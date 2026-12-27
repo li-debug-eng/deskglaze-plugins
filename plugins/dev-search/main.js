@@ -1,4 +1,4 @@
-// DeskGlaze 应用面板开发者搜索扩展（无顶栏占用，打开应用面板直接搜索即用，不联网）
+// DeskGlaze 应用面板开发者搜索扩展（无顶栏占用，通过快捷键打开应用面板搜索即用，不联网）
 const EN = desk.lang === 'en';
 const PS = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{dir}\\dev.ps1"';
 
@@ -6,19 +6,95 @@ function t(zh, en) {
   return EN ? en : zh;
 }
 
-// 不占顶栏，仅在应用面板搜索中生效；自定义面板提供用法速查
-desk.bar(null);
-desk.panel([
-  { tag: 'title', text: t('开发搜索用法速查', 'Dev Search Cheat Sheet'), icon: 'E943' },
-  { tag: 'row', text: '= 2560/1.5  或  0xff', sub: t('算式求值与十/十六/二进制互转（回车复制）', 'Math & radix converter'), icon: 'E8EF' },
-  { tag: 'row', text: 'ts  或  ts 1766770000', sub: t('当前时间戳、时间戳 ↔ 日期互转', 'Unix timestamp converter'), icon: 'E823' },
-  { tag: 'row', text: 'port 7897  或  kill 3000', sub: t('查看监听端口对应进程；kill 前缀回车结束进程', 'Inspect or kill listening ports'), icon: 'E968' },
-  { tag: 'row', text: 'b64 / b64d / url / urld', sub: t('UTF-8 Base64 与 URL 编解码', 'Base64 & URL encode/decode'), icon: 'E943' },
-  { tag: 'row', text: '#0A84FF  或  rgb(10,132,255)', sub: t('HEX ↔ RGB ↔ HSL 颜色互转', 'Color converter'), icon: 'E790' },
-  { tag: 'row', text: 'uuid / pwd 20 / ip', sub: t('生成 UUID v4、随机密码、查看本机局域网 IP', 'UUID, random password, LAN IP'), icon: 'E8D7' },
-]);
+const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64U_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 
-// ---------- 安全数学表达式解析器（支持 + - * / % ** ( ) 0x 0b 0o 及常用函数） ----------
+let pendingKill = null; // { token, pid, port, name, addr, startTicks, expiresAt }
+let lastKillNotice = '';
+let killSeq = 0;
+const inFlight = {};
+const armedCandidates = {}; // token -> { pid, port, name, addr, startTicks, expiresAt }
+
+function utf8Bytes(str) {
+  const out = [];
+  for (let i = 0; i < str.length; i++) {
+    const cp = str.codePointAt(i);
+    if (cp > 0xFFFF) i++;
+    if (cp < 0x80) out.push(cp);
+    else if (cp < 0x800) out.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+    else if (cp < 0x10000) out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+    else out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+  }
+  return out;
+}
+
+function encodeArg(str) {
+  const bytes = utf8Bytes(String(str || ''));
+  let out = 'b64:';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const b1 = has1 ? bytes[i + 1] : 0;
+    const b2 = has2 ? bytes[i + 2] : 0;
+    out += B64U_CHARS[b0 >> 2];
+    out += B64U_CHARS[((b0 & 3) << 4) | (b1 >> 4)];
+    if (has1) out += B64U_CHARS[((b1 & 15) << 2) | (b2 >> 6)];
+    if (has2) out += B64U_CHARS[b2 & 63];
+  }
+  return out;
+}
+
+function drawPanel() {
+  desk.bar(null);
+  const els = [];
+
+  if (pendingKill && pendingKill.expiresAt > Date.now()) {
+    els.push({
+      tag: 'title',
+      text: t('确认结束进程', 'Confirm Termination'),
+      icon: 'E7BA',
+    });
+    els.push({
+      tag: 'row',
+      text: `${pendingKill.name} (PID ${pendingKill.pid})`,
+      sub: `${pendingKill.addr}:${pendingKill.port} · ${t('将重新校验进程身份、所有者与监听端口', 'Re-validates process identity, owner & port')}`,
+      icon: 'E711',
+      bold: true,
+    });
+    els.push({
+      tag: 'columns',
+      items: [
+        [{ tag: 'button', text: t('确认结束', 'Terminate'), icon: 'E711', check: true, act: `confirmkill:${pendingKill.token}` }],
+        [{ tag: 'button', text: t('取消', 'Cancel'), icon: 'E72B', act: 'cancelkill' }],
+      ],
+    });
+    els.push({ tag: 'gap' });
+  } else if (pendingKill) {
+    pendingKill = null;
+  }
+
+  if (lastKillNotice) {
+    els.push({
+      tag: 'row',
+      text: lastKillNotice,
+      icon: 'E946',
+      bold: true,
+    });
+  }
+
+  els.push({ tag: 'title', text: t('开发搜索用法速查', 'Dev Search Cheat Sheet'), icon: 'E943' });
+  els.push({ tag: 'row', text: t('= 2560/1.5  或  0xff', '= 2560/1.5  or  0xff'), sub: t('算式求值与十/十六/二进制互转（回车复制）', 'Math & radix converter (Enter to copy)'), icon: 'E8EF' });
+  els.push({ tag: 'row', text: t('ts  或  ts 1766770000', 'ts  or  ts 1766770000'), sub: t('当前时间戳、时间戳 ↔ 日期互转', 'Unix timestamp converter'), icon: 'E823' });
+  els.push({ tag: 'row', text: t('port 7897  或  kill 3000', 'port 7897  or  kill 3000'), sub: t('查看监听端口；kill 需精确匹配并二次确认', 'Inspect ports; kill requires exact target & confirmation'), icon: 'E968' });
+  els.push({ tag: 'row', text: 'b64 / b64d / url / urld', sub: t('UTF-8 Base64 与 URL 编解码', 'UTF-8 Base64 & URL encode/decode'), icon: 'E943' });
+  els.push({ tag: 'row', text: t('#0A84FF  或  rgb(10,132,255)', '#0A84FF  or  rgb(10,132,255)'), sub: t('HEX ↔ RGB ↔ HSL 颜色互转', 'HEX / RGB / HSL color converter'), icon: 'E790' });
+  els.push({ tag: 'row', text: 'uuid / pwd 20 / ip', sub: t('系统加密随机密码、UUID v4、本机局域网 IP', 'CSPRNG password, UUID v4, LAN IP'), icon: 'E8D7' });
+
+  desk.panel(els);
+}
+
+// ---------- 安全数学表达式解析器（遵循标准优先级：-2^2 = -4，2^-3 = 0.125） ----------
 function evalMath(raw) {
   const s = raw.trim().replace(/\^/g, '**').replace(/×/g, '*').replace(/÷/g, '/');
   if (!s || s.length > 120) return null;
@@ -108,23 +184,15 @@ function evalMath(raw) {
     return left;
   }
   function parseTerm() {
-    let left = parsePower();
+    let left = parseUnary();
     while (peek() && peek().t === 'op' && (peek().v === '*' || peek().v === '/' || peek().v === '%')) {
       const op = next().v;
-      const right = parsePower();
+      const right = parseUnary();
       if (op === '*') left *= right;
       else if (op === '/') left /= right;
       else left %= right;
     }
     return left;
-  }
-  function parsePower() {
-    let base = parseUnary();
-    if (peek() && peek().t === 'op' && peek().v === '**') {
-      next();
-      base = Math.pow(base, parsePower());
-    }
-    return base;
   }
   function parseUnary() {
     if (peek() && peek().t === 'op' && (peek().v === '+' || peek().v === '-')) {
@@ -132,7 +200,15 @@ function evalMath(raw) {
       const v = parseUnary();
       return op === '-' ? -v : v;
     }
-    return parsePrimary();
+    return parsePower();
+  }
+  function parsePower() {
+    let base = parsePrimary();
+    if (peek() && peek().t === 'op' && peek().v === '**') {
+      next();
+      base = Math.pow(base, parseUnary());
+    }
+    return base;
   }
   function parsePrimary() {
     const tk = peek();
@@ -181,22 +257,7 @@ function fmtNum(v) {
   return String(Number(v.toPrecision(12)));
 }
 
-// ---------- UTF-8 Base64 ----------
-const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-
-function utf8Bytes(str) {
-  const out = [];
-  for (let i = 0; i < str.length; i++) {
-    const cp = str.codePointAt(i);
-    if (cp > 0xFFFF) i++;
-    if (cp < 0x80) out.push(cp);
-    else if (cp < 0x800) out.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
-    else if (cp < 0x10000) out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
-    else out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
-  }
-  return out;
-}
-
+// ---------- 严格 UTF-8 Base64（拒绝畸形填充、尾随脏比特与 UTF-16 代理码点） ----------
 function bytesToUtf8(bytes) {
   let out = '';
   for (let i = 0; i < bytes.length; ) {
@@ -211,7 +272,7 @@ function bytesToUtf8(bytes) {
     } else if ((b0 & 0xF0) === 0xE0) {
       if (i + 1 >= bytes.length || (bytes[i] & 0xC0) !== 0x80 || (bytes[i + 1] & 0xC0) !== 0x80) throw new Error('utf8');
       const cp = ((b0 & 0x0F) << 12) | ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F);
-      if (cp < 0x800) throw new Error('utf8');
+      if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) throw new Error('utf8');
       out += String.fromCharCode(cp);
     } else if ((b0 & 0xF8) === 0xF0) {
       if (i + 2 >= bytes.length || (bytes[i] & 0xC0) !== 0x80 || (bytes[i + 1] & 0xC0) !== 0x80 || (bytes[i + 2] & 0xC0) !== 0x80) throw new Error('utf8');
@@ -239,16 +300,30 @@ function b64Encode(str) {
 }
 
 function b64Decode(b64) {
-  const clean = b64.replace(/[\s-]/g, (m) => (m === '-' ? '+' : '')).replace(/_/g, '/');
-  if (!clean || clean.length % 4 === 1) return null;
-  const padded = clean + '='.repeat((4 - (clean.length % 4)) % 4);
+  const trimmed = String(b64 || '').replace(/\s+/g, '');
+  if (!trimmed) return null;
+  const isStd = /^[A-Za-z0-9+/]+={0,2}$/.test(trimmed);
+  const isUrl = /^[A-Za-z0-9_-]+={0,2}$/.test(trimmed);
+  if (!isStd && !isUrl) return null;
+  const hasPad = trimmed.includes('=');
+  if (hasPad && trimmed.length % 4 !== 0) return null;
+  if (!hasPad && trimmed.length % 4 === 1) return null;
+
+  const norm = isUrl ? trimmed.replace(/-/g, '+').replace(/_/g, '/') : trimmed;
+  const padded = hasPad ? norm : norm + '='.repeat((4 - (norm.length % 4)) % 4);
   const bytes = [];
   for (let i = 0; i < padded.length; i += 4) {
     const c1 = B64_CHARS.indexOf(padded[i]);
     const c2 = B64_CHARS.indexOf(padded[i + 1]);
-    const c3 = padded[i + 2] === '=' ? -2 : B64_CHARS.indexOf(padded[i + 2]);
-    const c4 = padded[i + 3] === '=' ? -2 : B64_CHARS.indexOf(padded[i + 3]);
+    const isPad3 = padded[i + 2] === '=';
+    const isPad4 = padded[i + 3] === '=';
+    if (isPad3 && !isPad4) return null;
+    if ((isPad3 || isPad4) && i + 4 !== padded.length) return null;
+    const c3 = isPad3 ? -2 : B64_CHARS.indexOf(padded[i + 2]);
+    const c4 = isPad4 ? -2 : B64_CHARS.indexOf(padded[i + 3]);
     if (c1 < 0 || c2 < 0 || c3 === -1 || c4 === -1) return null;
+    if (isPad3 && (c2 & 0x0F) !== 0) return null;
+    if (!isPad3 && isPad4 && (c3 & 0x03) !== 0) return null;
     bytes.push((c1 << 2) | (c2 >> 4));
     if (c3 >= 0) bytes.push(((c2 & 15) << 4) | (c3 >> 2));
     if (c4 >= 0) bytes.push(((c3 & 3) << 6) | c4);
@@ -304,32 +379,57 @@ function parseColor(q) {
   return null;
 }
 
-// ---------- UUID & Password ----------
-function genUuid() {
-  const hex = '0123456789abcdef';
-  let out = '';
-  for (let i = 0; i < 36; i++) {
-    if (i === 8 || i === 13 || i === 18 || i === 23) out += '-';
-    else if (i === 14) out += '4';
-    else if (i === 19) out += hex[Math.floor(Math.random() * 4) + 8];
-    else out += hex[Math.floor(Math.random() * 16)];
+function localizeKillError(code) {
+  switch (code) {
+    case 'invalid_pid':
+    case 'invalid_port':
+    case 'invalid_identity':
+      return t('进程标识无效', 'Invalid process target');
+    case 'protected_process':
+      return t('受保护的系统或核心进程，已拒绝结束', 'Protected system/core process; refused');
+    case 'wrong_session':
+      return t('目标不在当前桌面会话中，已拒绝结束', 'Target is outside current session; refused');
+    case 'not_current_user':
+      return t('目标不属于当前用户，已拒绝结束', 'Target is not owned by current user; refused');
+    case 'critical_process':
+      return t('系统关键进程，已拒绝结束', 'Windows critical process; refused');
+    case 'process_not_found':
+      return t('进程已退出或不存在', 'Process already exited');
+    case 'pid_reused':
+      return t('PID 已被其他进程复用，已中止操作', 'PID was reused by another process; aborted');
+    case 'port_not_owned':
+      return t('该进程已不再监听原端口，已中止操作', 'Process no longer owns the target port; aborted');
+    case 'access_denied':
+      return t('权限不足，无法结束该进程', 'Access denied');
+    default:
+      return t('结束进程失败', 'Failed to terminate process');
   }
-  return out;
 }
 
-function genPassword(len, symbols) {
-  const charset = symbols
-    ? 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_+='
-    : 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-  let out = '';
-  for (let i = 0; i < len; i++) out += charset[Math.floor(Math.random() * charset.length)];
-  return out;
+async function runDev(args, timeout = 8, dedupKey = '') {
+  if (dedupKey && inFlight[dedupKey]) {
+    return inFlight[dedupKey];
+  }
+  const p = (async () => {
+    const out = await desk.run(`${PS} ${args}`, { timeout });
+    const lines = String(out || '').trim().split(/\r?\n/).filter(Boolean);
+    if (lines.length === 0) throw new Error('empty_output');
+    const res = JSON.parse(lines[lines.length - 1]);
+    if (!res || typeof res !== 'object') throw new Error('invalid_json');
+    return res;
+  })();
+  if (dedupKey) {
+    inFlight[dedupKey] = p;
+    p.finally(() => { delete inFlight[dedupKey]; });
+  }
+  return p;
 }
 
-async function runDev(args, timeout = 8) {
-  const out = await desk.run(`${PS} ${args}`, { timeout });
-  const line = out.trim().split(/\r?\n/).pop() || '{}';
-  return JSON.parse(line);
+function pruneArmedCandidates() {
+  const now = Date.now();
+  for (const k of Object.keys(armedCandidates)) {
+    if (armedCandidates[k].expiresAt <= now) delete armedCandidates[k];
+  }
 }
 
 // ---------- 主搜索入口 ----------
@@ -338,14 +438,14 @@ desk.on('search', async ({ q }) => {
   if (!s) return [];
   const lo = s.toLowerCase();
 
-  // 1. 速查帮助
-  if (lo === 'dev' || lo === 'dev?' || lo === '?') {
+  // 1. 速查帮助（不使用单字符 ?，避免干扰普通搜索）
+  if (lo === 'dev' || lo === 'dev?' || lo === 'dev help') {
     return [
-      { text: '= 2560/1.5  /  0xff', sub: t('算式求值 & 进制互转', 'Math & radix'), icon: 'E8EF', open: ':plugin:dev-search' },
-      { text: 'ts  /  ts 1766770000', sub: t('Unix 时间戳 ↔ 日期时间', 'Timestamp converter'), icon: 'E823', open: ':plugin:dev-search' },
-      { text: 'port 7897  /  kill 3000', sub: t('监听端口查询与一键结束进程', 'Port inspect / kill'), icon: 'E968', open: ':plugin:dev-search' },
+      { text: t('= 2560/1.5  或  0xff', '= 2560/1.5  or  0xff'), sub: t('算式求值 & 进制互转', 'Math & radix'), icon: 'E8EF', open: ':plugin:dev-search' },
+      { text: t('ts  或  ts 1766770000', 'ts  or  ts 1766770000'), sub: t('Unix 时间戳 ↔ 日期时间', 'Timestamp converter'), icon: 'E823', open: ':plugin:dev-search' },
+      { text: t('port 7897  或  kill 3000', 'port 7897  or  kill 3000'), sub: t('端口查询与二次确认结束进程', 'Port inspect / confirmed kill'), icon: 'E968', open: ':plugin:dev-search' },
       { text: 'b64 / b64d / url / urld', sub: t('Base64 & URL 编解码', 'Base64 / URL'), icon: 'E943', open: ':plugin:dev-search' },
-      { text: 'uuid / pwd 20 / ip / #0A84FF', sub: t('UUID、随机密码、本机 IP、颜色转换', 'UUID / pwd / IP / color'), icon: 'E8D7', open: ':plugin:dev-search' },
+      { text: 'uuid / pwd 20 / ip / #0A84FF', sub: t('UUID、加密随机密码、本机 IP、颜色转换', 'UUID / CSPRNG pwd / IP / color'), icon: 'E8D7', open: ':plugin:dev-search' },
     ];
   }
 
@@ -353,25 +453,39 @@ desk.on('search', async ({ q }) => {
   const col = parseColor(s);
   if (col) return col;
 
-  // 3. UUID 生成
+  // 3. UUID v4（系统 CSPRNG）
   if (lo === 'uuid') {
-    const u = genUuid();
-    return [
-      { text: u, sub: t('UUID v4（小写）· 回车复制', 'UUID v4 (lowercase) · Enter to copy'), icon: 'E8D7', copy: u },
-      { text: u.toUpperCase(), sub: t('UUID v4（大写）· 回车复制', 'UUID v4 (uppercase) · Enter to copy'), icon: 'E8D7', copy: u.toUpperCase() },
-      { text: u.replace(/-/g, ''), sub: t('UUID v4（无连字符）· 回车复制', 'UUID v4 (compact) · Enter to copy'), icon: 'E8D7', copy: u.replace(/-/g, '') },
-    ];
+    try {
+      const res = await runDev('rand uuid', 8, 'rand:uuid');
+      if (!res.ok || typeof res.uuid !== 'string') return [];
+      const u = res.uuid;
+      return [
+        { text: u, sub: t('UUID v4（小写）· 回车复制', 'UUID v4 (lowercase) · Copy'), icon: 'E8D7', copy: u },
+        { text: u.toUpperCase(), sub: t('UUID v4（大写）· 回车复制', 'UUID v4 (uppercase) · Copy'), icon: 'E8D7', copy: u.toUpperCase() },
+        { text: u.replace(/-/g, ''), sub: t('UUID v4（无连字符）· 回车复制', 'UUID v4 (compact) · Copy'), icon: 'E8D7', copy: u.replace(/-/g, '') },
+      ];
+    } catch {
+      console.error('dev rand uuid failed');
+      return [];
+    }
   }
 
-  // 4. 随机密码生成
-  if (lo === 'pwd' || lo.startsWith('pwd ')) {
-    const len = Math.max(8, Math.min(64, Number(s.slice(3).trim()) || 16));
-    const p1 = genPassword(len, true);
-    const p2 = genPassword(len, false);
-    return [
-      { text: p1, sub: t(`${len} 位强密码（含符号）· 回车复制`, `${len}-char strong password · Copy`), icon: 'E8D7', copy: p1 },
-      { text: p2, sub: t(`${len} 位密码（字母+数字）· 回车复制`, `${len}-char alphanumeric · Copy`), icon: 'E8D7', copy: p2 },
-    ];
+  // 4. 随机密码（系统 CSPRNG，仅匹配 pwd 或 pwd <8-64 整数>，不误伤 "pwd manager" 等普通搜索）
+  const pwdMatch = lo.match(/^pwd(?:\s+(\d{1,3}))?$/);
+  if (pwdMatch) {
+    const rawLen = pwdMatch[1] ? Number(pwdMatch[1]) : 16;
+    const len = Math.max(8, Math.min(64, rawLen));
+    try {
+      const res = await runDev(`rand pwd ${len}`, 8, `rand:pwd:${len}`);
+      if (!res.ok || typeof res.strong !== 'string' || typeof res.alnum !== 'string') return [];
+      return [
+        { text: res.strong, sub: t(`${len} 位随机密码（含符号，CSPRNG）· 回车复制`, `${len}-char password (symbols, CSPRNG) · Copy`), icon: 'E8D7', copy: res.strong },
+        { text: res.alnum, sub: t(`${len} 位随机密码（字母+数字，CSPRNG）· 回车复制`, `${len}-char alphanumeric (CSPRNG) · Copy`), icon: 'E8D7', copy: res.alnum },
+      ];
+    } catch {
+      console.error('dev rand pwd failed');
+      return [];
+    }
   }
 
   // 5. 时间戳转换
@@ -399,7 +513,7 @@ desk.on('search', async ({ q }) => {
           { text: d.toISOString(), sub: t('UTC ISO 8601 · 回车复制', 'UTC ISO 8601 · Copy'), icon: 'E823', copy: d.toISOString() },
         ];
       }
-    } else {
+    } else if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(arg)) {
       const parsed = arg.includes('T') ? arg : arg.replace(/-/g, '/');
       const d = new Date(parsed);
       if (!Number.isNaN(d.getTime())) {
@@ -420,9 +534,10 @@ desk.on('search', async ({ q }) => {
     return [{ text: enc, sub: t('Base64 编码结果 · 回车复制', 'Base64 encoded · Copy'), icon: 'E943', copy: enc }];
   }
   if (lo.startsWith('b64d ') && s.length > 5) {
-    const dec = b64Decode(s.slice(5).trim());
+    const rawB64 = s.slice(5).trim();
+    const dec = b64Decode(rawB64);
     if (dec !== null) return [{ text: dec, sub: t('Base64 解码结果 · 回车复制', 'Base64 decoded · Copy'), icon: 'E943', copy: dec }];
-    return [{ text: t('无效的 Base64 字符串', 'Invalid Base64'), sub: s.slice(5).trim(), icon: 'E783' }];
+    return [{ text: t('无效的 Base64 或 UTF-8 字符串', 'Invalid Base64 or UTF-8 string'), sub: t('请检查填充与字符格式', 'Check padding and characters'), icon: 'E783' }];
   }
   if (lo.startsWith('url ') && s.length > 4) {
     const enc = encodeURIComponent(s.slice(4));
@@ -433,14 +548,14 @@ desk.on('search', async ({ q }) => {
       const dec = decodeURIComponent(s.slice(5).trim());
       return [{ text: dec, sub: t('URL 解码结果 · 回车复制', 'URL decoded · Copy'), icon: 'E71B', copy: dec }];
     } catch {
-      return [{ text: t('无效的 URL 编码', 'Invalid URL encoding'), sub: s.slice(5).trim(), icon: 'E783' }];
+      return [{ text: t('无效的 URL 编码', 'Invalid URL encoding'), sub: t('请检查 % 转义序列', 'Check percent-encoding'), icon: 'E783' }];
     }
   }
 
   // 7. 本机局域网 IP
   if (lo === 'ip') {
     try {
-      const res = await runDev('ip', 8);
+      const res = await runDev('ip', 8, 'ip');
       const ips = Array.isArray(res.ips) ? res.ips : [];
       if (ips.length === 0) return [{ text: t('未检测到局域网 IP', 'No LAN IP found'), icon: 'E968' }];
       return ips.slice(0, 6).map((x) => ({
@@ -449,66 +564,108 @@ desk.on('search', async ({ q }) => {
         icon: 'E968',
         copy: x.ip,
       }));
-    } catch (e) {
-      console.error('dev ip failed:', e);
+    } catch {
+      console.error('dev ip failed');
       return [];
     }
   }
 
-  // 8. 查端口 / 结束占用端口进程
-  if (lo === 'port' || lo.startsWith('port ') || lo.startsWith('port:') || lo === 'kill' || lo.startsWith('kill ') || lo.startsWith('kill:')) {
-    const isKill = lo === 'kill' || lo.startsWith('kill ') || lo.startsWith('kill:');
-    const filter = s.slice(4).replace(/^[:：\s]+/, '').trim().replace(/[^a-zA-Z0-9._-]/g, '');
+  // 8. 查端口（只读查询，支持前缀/子串过滤）
+  if (lo === 'port' || lo.startsWith('port ') || lo.startsWith('port:')) {
+    const rawFilter = s.slice(4).replace(/^[:：\s]+/, '').trim();
+    const arg = rawFilter ? `ports ${encodeArg(rawFilter)}` : 'ports';
     try {
-      const res = await runDev(filter ? `ports ${filter}` : 'ports', 8);
+      const res = await runDev(arg, 8, arg);
       const ports = Array.isArray(res.ports) ? res.ports : [];
       if (ports.length === 0) {
         return [{
-          text: filter ? t(`未找到监听端口或进程：${filter}`, `No listening port matching: ${filter}`) : t('当前无用户态监听端口', 'No listening ports'),
+          text: rawFilter ? t('未找到匹配的监听端口或进程', 'No matching listening port or process') : t('当前无用户态监听端口', 'No listening ports'),
           sub: t('仅扫描 TCP LISTEN 进程', 'TCP LISTEN processes'),
           icon: 'E968',
         }];
       }
-      const items = [];
-      for (const p of ports.slice(0, isKill ? 6 : 5)) {
-        if (isKill) {
-          items.push({
-            text: t(`结束 ${p.name} (:${p.port})`, `Kill ${p.name} (:${p.port})`),
-            sub: `PID ${p.pid} · ${p.addr}:${p.port} · ${t('回车立即结束进程', 'Enter to kill process')}`,
-            icon: 'E711',
-            act: `kill:${p.pid}:${p.name}:${p.port}`,
-          });
-        } else {
-          items.push({
-            text: `:${p.port}  ${p.name}`,
-            sub: `PID ${p.pid} · ${p.addr} · ${t('回车复制 PID（输入 kill 端口号 可直接结束）', 'Enter to copy PID (use "kill <port>" to terminate)')}`,
-            icon: 'E968',
-            copy: String(p.pid),
-          });
-        }
-      }
-      if (!isKill && filter && ports.length === 1) {
-        const p = ports[0];
-        items.push({
-          text: t(`结束进程 ${p.name} (PID ${p.pid})`, `Kill ${p.name} (PID ${p.pid})`),
-          sub: t(`释放端口 :${p.port}`, `Free port :${p.port}`),
-          icon: 'E711',
-          act: `kill:${p.pid}:${p.name}:${p.port}`,
-        });
-      }
-      return items.slice(0, 6);
-    } catch (e) {
-      console.error('dev ports failed:', e);
+      return ports.slice(0, 6).map((p) => ({
+        text: `:${p.port}  ${p.name}`,
+        sub: `PID ${p.pid} · ${p.addr} · ${t('回车复制 PID（输入 kill 端口号 结束）', 'Enter to copy PID (use "kill <port>" to stop)')}`,
+        icon: 'E968',
+        copy: String(p.pid),
+      }));
+    } catch {
+      console.error('dev ports failed');
       return [];
     }
   }
 
-  // 9. 算式计算 & 进制转换
+  // 9. 结束监听进程（必须提供精确端口号或精确进程名，回车后打开面板二次确认）
+  if (lo === 'kill' || lo.startsWith('kill ') || lo.startsWith('kill:')) {
+    const rawTarget = s.slice(4).replace(/^[:：\s]+/, '').trim();
+    if (!rawTarget) {
+      return [{
+        text: t('请输入精确端口号或进程名，例如 kill 3000', 'Enter exact port or process name, e.g. kill 3000'),
+        sub: t('仅允许结束当前用户的非关键监听进程，且需二次确认', 'Current-user non-critical listeners only, with confirmation'),
+        icon: 'E968',
+      }];
+    }
+    const arg = `ports-exact ${encodeArg(rawTarget)}`;
+    try {
+      const res = await runDev(arg, 8, arg);
+      const ports = Array.isArray(res.ports) ? res.ports : [];
+      if (ports.length === 0) {
+        return [{
+          text: t('未找到精确匹配的监听端口或进程', 'No exact listening port or process match'),
+          sub: t('kill 仅精确匹配端口号或完整进程名', 'kill requires an exact port number or full process name'),
+          icon: 'E968',
+        }];
+      }
+      pruneArmedCandidates();
+      const items = [];
+      for (const p of ports.slice(0, 6)) {
+        if (!p.killable) {
+          items.push({
+            text: `${p.name} (:${p.port})`,
+            sub: `PID ${p.pid} · ${t('系统或非当前用户进程，禁止通过插件结束', 'Protected or non-current-user process')}`,
+            icon: 'E72E',
+          });
+          continue;
+        }
+        const token = String(++killSeq);
+        armedCandidates[token] = {
+          token,
+          pid: p.pid,
+          port: p.port,
+          name: p.name,
+          addr: p.addr,
+          startTicks: String(p.startTicks || ''),
+          expiresAt: Date.now() + 60000,
+        };
+        items.push({
+          text: t(`结束 ${p.name} (:${p.port})`, `Terminate ${p.name} (:${p.port})`),
+          sub: `PID ${p.pid} · ${p.addr}:${p.port} · ${t('回车打开二次确认面板', 'Enter to open confirmation panel')}`,
+          icon: 'E711',
+          act: `armkill:${token}`,
+        });
+      }
+      return items;
+    } catch {
+      console.error('dev kill-lookup failed');
+      return [];
+    }
+  }
+
+  // 10. 算式计算 & 进制转换（默认仅响应 "= 表达式" 与 0x/0b/0o 进制字面量，避免与内置计算器、日期及普通应用名冲突；可在设置中开启无等号算式）
   const isExplicitEq = s.startsWith('=');
   const expr = isExplicitEq ? s.slice(1).trim() : s;
+  if (!expr) return [];
   const looksRadix = /^0[xXoObB][0-9a-fA-F_]+$/.test(expr);
-  const looksMath = /\d/.test(expr) && /[+\-*/%^()]/.test(expr) && /^[0-9a-zA-Z_+\-*/%^().,\s×÷]+$/.test(expr);
-  if (isExplicitEq || looksRadix || looksMath) {
+  const looksDate = /^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(expr);
+  const looksBareNumber = /^[+-]?\d+(?:\.\d+)?$/.test(expr);
+  const allowBareMath = desk.settings.bare_math === '1';
+  const looksBareMath = allowBareMath && !looksDate && !looksBareNumber
+    && /\d/.test(expr)
+    && /[+\-*/%^()]/.test(expr)
+    && /^[0-9a-zA-Z_+\-*/%^().,\s×÷]+$/.test(expr);
+
+  if (isExplicitEq || looksRadix || looksBareMath) {
     const val = evalMath(expr);
     if (val !== null) {
       const dec = fmtNum(val);
@@ -534,28 +691,81 @@ desk.on('search', async ({ q }) => {
 });
 
 desk.on('act', async ({ act }) => {
-  if (!act || !act.startsWith('kill:')) return;
-  const parts = act.split(':');
-  const pid = Number(parts[1]);
-  const name = parts[2] || `PID ${pid}`;
-  const port = parts[3] || '';
-  if (!Number.isInteger(pid) || pid <= 4) return;
-  try {
-    const res = await runDev(`kill ${pid}`, 8);
-    if (res.ok) {
+  if (!act) return;
+
+  if (act === 'cancelkill') {
+    pendingKill = null;
+    lastKillNotice = '';
+    drawPanel();
+    return;
+  }
+
+  if (act.startsWith('armkill:')) {
+    pruneArmedCandidates();
+    const token = act.slice(8);
+    const cand = armedCandidates[token];
+    if (!cand) {
+      lastKillNotice = t('该进程条目已过期，请重新搜索 kill 目标', 'Target expired; search kill target again');
+      pendingKill = null;
+      drawPanel();
+      desk.open(':plugin:dev-search');
+      return;
+    }
+    pendingKill = { ...cand, expiresAt: Date.now() + 30000 };
+    lastKillNotice = '';
+    drawPanel();
+    desk.open(':plugin:dev-search');
+    return;
+  }
+
+  if (act.startsWith('confirmkill:')) {
+    const token = act.slice(12);
+    if (!pendingKill || pendingKill.token !== token || pendingKill.expiresAt <= Date.now()) {
+      pendingKill = null;
+      lastKillNotice = t('确认已过期，请重新搜索 kill 目标', 'Confirmation expired; search kill target again');
+      drawPanel();
+      return;
+    }
+    const target = pendingKill;
+    pendingKill = null;
+    delete armedCandidates[token];
+    drawPanel();
+
+    try {
+      const res = await runDev(`kill ${target.pid} ${target.port} ${target.startTicks}`, 8);
+      if (res.ok === true) {
+        lastKillNotice = t(`已结束进程 ${target.name} (PID ${target.pid} · :${target.port})`, `Terminated ${target.name} (PID ${target.pid} · :${target.port})`);
+        drawPanel();
+        desk.notify({
+          title: t(`已结束进程 ${target.name}`, `Terminated ${target.name}`),
+          sub: `PID ${target.pid} · :${target.port}`,
+          icon: 'E73E',
+        });
+      } else {
+        const msg = localizeKillError(res.error);
+        lastKillNotice = `${target.name} (PID ${target.pid}): ${msg}`;
+        drawPanel();
+        desk.notify({
+          title: t(`结束进程失败 (${target.name})`, `Failed to terminate ${target.name}`),
+          sub: msg,
+          icon: 'E783',
+        });
+      }
+    } catch {
+      console.error('dev kill failed');
+      lastKillNotice = t(`结束进程失败 (${target.name})`, `Failed to terminate ${target.name}`);
+      drawPanel();
       desk.notify({
-        title: t(`已结束进程 ${name}`, `Terminated ${name}`),
-        sub: port ? `PID ${pid} · :${port}` : `PID ${pid}`,
-        icon: 'E73E',
-      });
-    } else {
-      desk.notify({
-        title: t(`结束进程失败 (${name})`, `Failed to terminate ${name}`),
-        sub: res.error || t('可能权限不足或进程已退出', 'Permission denied or already exited'),
+        title: t(`结束进程失败 (${target.name})`, `Failed to terminate ${target.name}`),
+        sub: t('脚本执行异常', 'Helper execution error'),
         icon: 'E783',
       });
     }
-  } catch (e) {
-    console.error('kill failed:', e);
   }
 });
+
+desk.on('set', drawPanel);
+desk.on('theme', drawPanel);
+desk.on('show', drawPanel);
+
+drawPanel();
