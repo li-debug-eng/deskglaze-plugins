@@ -1,7 +1,8 @@
 param(
     [string]$Cmd = 'status',
     [string]$Arg1 = '',
-    [string]$Arg2 = ''
+    [string]$Arg2 = '',
+    [string]$Arg3 = ''
 )
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -239,17 +240,48 @@ public static class DeskGlazeVolCtl
         return sb.ToString();
     }
 
+    static string TruncName(string s, int maxLen)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        s = s.Trim();
+        return s.Length > maxLen ? s.Substring(0, maxLen) : s;
+    }
+
+    static string GetDefaultEndpointId(IMMDeviceEnumerator en, int role)
+    {
+        IMMDevice dev;
+        if (en.GetDefaultAudioEndpoint(0, role, out dev) != 0 || dev == null) return "";
+        string id;
+        return dev.GetId(out id) == 0 && !string.IsNullOrEmpty(id) ? id : "";
+    }
+
+    static IMMDevice GetTargetEndpoint(IMMDeviceEnumerator en, string endpointId)
+    {
+        IMMDevice dev;
+        if (!string.IsNullOrEmpty(endpointId))
+        {
+            if (en.GetDevice(endpointId, out dev) != 0 || dev == null) return null;
+            uint devState;
+            if (dev.GetState(out devState) != 0 || devState != 1) return null;
+            return dev;
+        }
+        if (en.GetDefaultAudioEndpoint(0, 0, out dev) != 0 || dev == null) return null;
+        return dev;
+    }
+
     public static string GetStatus()
     {
         var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
         IMMDevice def = null;
-        string defId = "";
+        string defId0 = "";
+        string defId1 = GetDefaultEndpointId(en, 1);
+        string defId2 = GetDefaultEndpointId(en, 2);
         int masterVol = 0;
         bool masterMute = false;
 
         if (en.GetDefaultAudioEndpoint(0, 0, out def) == 0 && def != null)
         {
-            def.GetId(out defId);
+            def.GetId(out defId0);
             Guid epVolIid = typeof(IAudioEndpointVolume).GUID;
             object volObj;
             if (def.Activate(ref epVolIid, 23, IntPtr.Zero, out volObj) == 0 && volObj != null)
@@ -261,7 +293,7 @@ public static class DeskGlazeVolCtl
             }
         }
 
-        var outputs = new List<Tuple<string, string, bool>>();
+        var outputs = new List<Tuple<string, string, bool, bool>>();
         IMMDeviceCollection col;
         if (en.EnumAudioEndpoints(0, 1, out col) == 0 && col != null)
         {
@@ -272,12 +304,22 @@ public static class DeskGlazeVolCtl
                 IMMDevice d;
                 if (col.Item(i, out d) != 0 || d == null) continue;
                 string id;
-                d.GetId(out id);
-                string name = GetFriendlyDeviceName(d);
-                if (string.IsNullOrEmpty(name)) name = id;
-                outputs.Add(Tuple.Create(id, name, id == defId));
+                if (d.GetId(out id) != 0 || string.IsNullOrEmpty(id)) continue;
+                string name = TruncName(GetFriendlyDeviceName(d), 80);
+                if (string.IsNullOrEmpty(name)) name = TruncName(id, 80);
+                bool isDef = id == defId0;
+                bool allDef = isDef && id == defId1 && id == defId2;
+                outputs.Add(Tuple.Create(id, name, isDef, allDef));
             }
         }
+        outputs.Sort((a, b) =>
+        {
+            int c = b.Item3.CompareTo(a.Item3);
+            if (c != 0) return c;
+            return string.Compare(a.Item2, b.Item2, StringComparison.OrdinalIgnoreCase);
+        });
+        int outputsTotal = outputs.Count;
+        if (outputs.Count > 24) outputs = outputs.GetRange(0, 24);
 
         var groups = new Dictionary<string, AppGroup>(StringComparer.OrdinalIgnoreCase);
         if (def != null)
@@ -308,7 +350,7 @@ public static class DeskGlazeVolCtl
                         if (isSys)
                         {
                             key = "__sys__";
-                            name = "\u7cfb\u7edf\u58f0\u97f3";
+                            name = "System Sounds";
                         }
                         else
                         {
@@ -327,7 +369,7 @@ public static class DeskGlazeVolCtl
                         AppGroup g;
                         if (!groups.TryGetValue(key, out g))
                         {
-                            g = new AppGroup { Key = key, Name = name, Vol = volPct, Mute = mu, Active = active, Sys = isSys, HasActiveVol = active };
+                            g = new AppGroup { Key = key, Name = TruncName(name, 80), Vol = volPct, Mute = mu, Active = active, Sys = isSys, HasActiveVol = active };
                             groups[key] = g;
                         }
                         else
@@ -360,14 +402,22 @@ public static class DeskGlazeVolCtl
             return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
         });
 
+        int appsTotal = apps.Count;
+        if (apps.Count > 60) apps = apps.GetRange(0, 60);
+
         var sb = new StringBuilder();
-        sb.Append("{\"master\":{\"vol\":").Append(masterVol).Append(",\"mute\":").Append(masterMute ? "true" : "false").Append("},\"outputs\":[");
+        sb.Append("{\"endpointId\":\"").Append(JsonEsc(defId0))
+          .Append("\",\"master\":{\"vol\":").Append(masterVol).Append(",\"mute\":").Append(masterMute ? "true" : "false")
+          .Append("},\"outputsTotal\":").Append(outputsTotal)
+          .Append(",\"appsTotal\":").Append(appsTotal)
+          .Append(",\"outputs\":[");
         for (int i = 0; i < outputs.Count; i++)
         {
             if (i > 0) sb.Append(',');
             sb.Append("{\"id\":\"").Append(JsonEsc(outputs[i].Item1))
               .Append("\",\"name\":\"").Append(JsonEsc(outputs[i].Item2))
-              .Append("\",\"isDefault\":").Append(outputs[i].Item3 ? "true" : "false").Append('}');
+              .Append("\",\"isDefault\":").Append(outputs[i].Item3 ? "true" : "false")
+              .Append(",\"allRolesDefault\":").Append(outputs[i].Item4 ? "true" : "false").Append('}');
         }
         sb.Append("],\"apps\":[");
         for (int i = 0; i < apps.Count; i++)
@@ -385,84 +435,107 @@ public static class DeskGlazeVolCtl
         return sb.ToString();
     }
 
-    public static bool SetMaster(int volPct, bool hasVol, bool muteVal, bool hasMute)
+    public static bool SetMaster(int volPct, bool hasVol, bool muteVal, bool hasMute, string endpointId)
     {
+        if (!hasVol && !hasMute) return false;
         var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-        IMMDevice def;
-        if (en.GetDefaultAudioEndpoint(0, 0, out def) != 0 || def == null) return false;
+        IMMDevice def = GetTargetEndpoint(en, endpointId);
+        if (def == null) return false;
         Guid iid = typeof(IAudioEndpointVolume).GUID;
         object o;
-        if (def.Activate(ref iid, 23, IntPtr.Zero, out o) != 0 || o == null) return false;
+        if (def.Activate(ref iid, 23, IntPtr.Zero, out o) < 0 || o == null) return false;
         var epv = (IAudioEndpointVolume)o;
         Guid ctx = Guid.Empty;
+        bool ok = true;
         if (hasVol)
         {
             float f = Math.Max(0f, Math.Min(1f, volPct / 100f));
-            epv.SetMasterVolumeLevelScalar(f, ref ctx);
-            if (volPct > 0) epv.SetMute(false, ref ctx);
+            if (epv.SetMasterVolumeLevelScalar(f, ref ctx) < 0)
+            {
+                ok = false;
+            }
+            else if (volPct > 0 && epv.SetMute(false, ref ctx) < 0)
+            {
+                ok = false;
+            }
         }
-        if (hasMute) epv.SetMute(muteVal, ref ctx);
-        return true;
+        if (hasMute)
+        {
+            if (epv.SetMute(muteVal, ref ctx) < 0) ok = false;
+        }
+        return ok;
     }
 
-    public static bool SetApp(string targetKey, int volPct, bool hasVol, bool muteVal, bool hasMute)
+    public static bool SetApp(string targetKey, int volPct, bool hasVol, bool muteVal, bool hasMute, string endpointId)
     {
+        if ((!hasVol && !hasMute) || string.IsNullOrEmpty(targetKey)) return false;
         var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-        IMMDevice def;
-        if (en.GetDefaultAudioEndpoint(0, 0, out def) != 0 || def == null) return false;
+        IMMDevice def = GetTargetEndpoint(en, endpointId);
+        if (def == null) return false;
         Guid mgrIid = typeof(IAudioSessionManager2).GUID;
         object mgrObj;
-        if (def.Activate(ref mgrIid, 23, IntPtr.Zero, out mgrObj) != 0 || mgrObj == null) return false;
+        if (def.Activate(ref mgrIid, 23, IntPtr.Zero, out mgrObj) < 0 || mgrObj == null) return false;
         var mgr = (IAudioSessionManager2)mgrObj;
         IAudioSessionEnumerator se;
-        if (mgr.GetSessionEnumerator(out se) != 0 || se == null) return false;
+        if (mgr.GetSessionEnumerator(out se) < 0 || se == null) return false;
         int sc;
-        se.GetCount(out sc);
-        bool hit = false;
+        if (se.GetCount(out sc) < 0) return false;
+        int matched = 0;
+        bool allOk = true;
         Guid ctx = Guid.Empty;
         for (int i = 0; i < sc; i++)
         {
             IAudioSessionControl2 s;
-            if (se.GetSession(i, out s) != 0 || s == null) continue;
+            if (se.GetSession(i, out s) < 0 || s == null) continue;
+            int st;
+            if (s.GetState(out st) >= 0 && st == 2) continue;
             bool isSys = s.IsSystemSoundsSession() == 0;
             string key;
             if (isSys) key = "__sys__";
             else
             {
                 uint pid;
-                s.GetProcessId(out pid);
+                if (s.GetProcessId(out pid) < 0) continue;
                 string dummy;
                 if (!GetProcessInfo(pid, out key, out dummy)) continue;
             }
             if (!key.Equals(targetKey, StringComparison.OrdinalIgnoreCase)) continue;
+            matched++;
             var sv = (ISimpleAudioVolume)s;
             if (hasVol)
             {
                 float f = Math.Max(0f, Math.Min(1f, volPct / 100f));
-                sv.SetMasterVolume(f, ref ctx);
-                if (volPct > 0) sv.SetMute(false, ref ctx);
-                hit = true;
+                if (sv.SetMasterVolume(f, ref ctx) < 0)
+                {
+                    allOk = false;
+                }
+                else if (volPct > 0 && sv.SetMute(false, ref ctx) < 0)
+                {
+                    allOk = false;
+                }
             }
             if (hasMute)
             {
-                sv.SetMute(muteVal, ref ctx);
-                hit = true;
+                if (sv.SetMute(muteVal, ref ctx) < 0) allOk = false;
             }
         }
-        return hit;
+        return matched > 0 && allOk;
     }
 
     public static bool SetOutput(string devId)
     {
+        if (string.IsNullOrEmpty(devId)) return false;
         try
         {
+            var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            if (GetTargetEndpoint(en, devId) == null) return false;
             var pc = (IPolicyConfig)new PolicyConfigClient();
-            bool ok = false;
+            bool allOk = true;
             for (int role = 0; role <= 2; role++)
             {
-                if (pc.SetDefaultEndpoint(devId, role) == 0) ok = true;
+                if (pc.SetDefaultEndpoint(devId, role) < 0) allOk = false;
             }
-            return ok;
+            return allOk;
         }
         catch { return false; }
     }
@@ -473,32 +546,56 @@ if (-not ('DeskGlazeVolCtl' -as [type])) {
     Add-Type -TypeDefinition $code -Language CSharp
 }
 
+function Decode-Arg([string]$s) {
+    if ([string]::IsNullOrEmpty($s)) { return '' }
+    if ($s.StartsWith('b64:')) {
+        $b = $s.Substring(4).Replace('-', '+').Replace('_', '/')
+        switch ($b.Length % 4) {
+            2 { $b += '==' }
+            3 { $b += '=' }
+            1 { return '' }
+        }
+        try {
+            return [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b))
+        } catch {
+            return ''
+        }
+    }
+    return $s
+}
+
+$a1 = Decode-Arg $Arg1
+$a2 = Decode-Arg $Arg2
+$a3 = Decode-Arg $Arg3
+
 switch ($Cmd.ToLowerInvariant()) {
     'status' {
         [DeskGlazeVolCtl]::GetStatus()
     }
     'master' {
-        $v = [int]$Arg1
-        $ok = [DeskGlazeVolCtl]::SetMaster($v, $true, $false, $false)
+        $v = 0
+        if (-not [int]::TryParse($a1, [ref]$v)) { '{"ok":false,"error":"invalid_vol"}'; exit 0 }
+        $ok = [DeskGlazeVolCtl]::SetMaster($v, $true, $false, $false, $a2)
         "{`"ok`":$($ok.ToString().ToLower())}"
     }
     'mastermute' {
-        $m = ($Arg1 -eq '1' -or $Arg1 -eq 'true')
-        $ok = [DeskGlazeVolCtl]::SetMaster(0, $false, $m, $true)
+        $m = ($a1 -eq '1' -or $a1 -eq 'true')
+        $ok = [DeskGlazeVolCtl]::SetMaster(0, $false, $m, $true, $a2)
         "{`"ok`":$($ok.ToString().ToLower())}"
     }
     'app' {
-        $v = [int]$Arg2
-        $ok = [DeskGlazeVolCtl]::SetApp($Arg1, $v, $true, $false, $false)
+        $v = 0
+        if (-not [int]::TryParse($a2, [ref]$v)) { '{"ok":false,"error":"invalid_vol"}'; exit 0 }
+        $ok = [DeskGlazeVolCtl]::SetApp($a1, $v, $true, $false, $false, $a3)
         "{`"ok`":$($ok.ToString().ToLower())}"
     }
     'appmute' {
-        $m = ($Arg2 -eq '1' -or $Arg2 -eq 'true')
-        $ok = [DeskGlazeVolCtl]::SetApp($Arg1, 0, $false, $m, $true)
+        $m = ($a2 -eq '1' -or $a2 -eq 'true')
+        $ok = [DeskGlazeVolCtl]::SetApp($a1, 0, $false, $m, $true, $a3)
         "{`"ok`":$($ok.ToString().ToLower())}"
     }
     'output' {
-        $ok = [DeskGlazeVolCtl]::SetOutput($Arg1)
+        $ok = [DeskGlazeVolCtl]::SetOutput($a1)
         "{`"ok`":$($ok.ToString().ToLower())}"
     }
     default {
