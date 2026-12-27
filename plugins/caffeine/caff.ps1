@@ -77,28 +77,40 @@ public static class DeskGlazeCaffCtl
     {
         Guid activeGuid = Guid.Empty;
         IntPtr pActive;
-        if (PowerGetActiveScheme(IntPtr.Zero, out pActive) == 0 && pActive != IntPtr.Zero)
+        if (PowerGetActiveScheme(IntPtr.Zero, out pActive) != 0 || pActive == IntPtr.Zero)
+        {
+            return "{\"ok\":false,\"error\":\"power_active_failed\"}";
+        }
+        try
         {
             activeGuid = (Guid)Marshal.PtrToStructure(pActive, typeof(Guid));
+        }
+        finally
+        {
             LocalFree(pActive);
         }
 
         var plans = new List<Tuple<Guid, string, bool>>();
         var seen = new HashSet<Guid>();
-        for (uint idx = 0; idx < 64; idx++)
+        for (uint idx = 0; idx < 64 && plans.Count < 32; idx++)
         {
             uint sz = 16;
             byte[] buf = new byte[16];
             uint res = PowerEnumerate(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, ACCESS_SCHEME, idx, buf, ref sz);
             if (res == 259) break;
-            if (res != 0 || sz < 16) continue;
+            if (res != 0 || sz < 16)
+            {
+                return "{\"ok\":false,\"error\":\"power_enum_failed\"}";
+            }
             Guid g = new Guid(buf);
             if (!seen.Add(g)) continue;
-            plans.Add(Tuple.Create(g, ReadFriendlyName(g), g == activeGuid));
+            string fname = ReadFriendlyName(g).Trim();
+            if (fname.Length > 80) fname = fname.Substring(0, 80);
+            plans.Add(Tuple.Create(g, fname, g == activeGuid));
         }
 
         var sb = new StringBuilder();
-        sb.Append("{\"active\":\"").Append(activeGuid.ToString()).Append("\",\"plans\":[");
+        sb.Append("{\"ok\":true,\"active\":\"").Append(activeGuid.ToString()).Append("\",\"plans\":[");
         for (int i = 0; i < plans.Count; i++)
         {
             if (i > 0) sb.Append(',');
@@ -125,25 +137,28 @@ public static class DeskGlazeCaffCtl
 }
 '@
 
-if (-not ('DeskGlazeCaffCtl' -as [type])) {
-    Add-Type -TypeDefinition $code -Language CSharp
-}
+try {
+    if (-not ('DeskGlazeCaffCtl' -as [type])) {
+        Add-Type -TypeDefinition $code -Language CSharp
+    }
 
-switch ($Cmd.ToLowerInvariant()) {
-    'status' {
-        [DeskGlazeCaffCtl]::GetStatus()
+    switch ($Cmd.ToLowerInvariant()) {
+        'status' {
+            [DeskGlazeCaffCtl]::GetStatus()
+        }
+        'pulse' {
+            $keep = ($Arg1 -ne '0')
+            $ok = [DeskGlazeCaffCtl]::Pulse($keep)
+            "{`"ok`":$($ok.ToString().ToLower())}"
+        }
+        'plan' {
+            $ok = [DeskGlazeCaffCtl]::SetPlan($Arg1)
+            "{`"ok`":$($ok.ToString().ToLower())}"
+        }
+        default {
+            '{"ok":false,"error":"usage"}'
+        }
     }
-    'pulse' {
-        $keep = ($Arg1 -ne '0')
-        $ok = [DeskGlazeCaffCtl]::Pulse($keep)
-        "{`"ok`":$($ok.ToString().ToLower())}"
-    }
-    'plan' {
-        $ok = [DeskGlazeCaffCtl]::SetPlan($Arg1)
-        "{`"ok`":$($ok.ToString().ToLower())}"
-    }
-    default {
-        '{"ok":false,"error":"usage"}'
-        exit 1
-    }
+} catch {
+    '{"ok":false,"error":"helper_unavailable"}'
 }
