@@ -44,12 +44,14 @@ let panelTimer = 0;
 let bgTimer = 0;
 let postSwitchTimer = 0;
 let refreshSeq = 0;
+let settingsVer = 0;
 let statusInFlight = false;
 let mutationGen = 0;
 let lastSlideAt = 0;
 let queueRunning = false;
 let pendingDrainRefresh = false;
 let mustReconcileSwitch = false;
+let mustReconcileSettings = false;
 let mustReconcileError = false;
 let mustReconcileErrorMsg = '';
 let lastSessionsSetting = desk.settings.sessions || 'all';
@@ -414,6 +416,7 @@ async function refresh(silent = false, opts = {}) {
 
   const seq = ++refreshSeq;
   const gen = mutationGen;
+  const sVer = settingsVer;
   statusInFlight = true;
   if (!silent) {
     state.loading = true;
@@ -423,9 +426,14 @@ async function refresh(silent = false, opts = {}) {
   try {
     const res = await runVol(`status ${sessionsArg()} ${syncCallsArg()}`, 'status', 12);
     if (seq !== refreshSeq) return;
+    if (sVer !== settingsVer) {
+      mustReconcileSettings = true;
+      return;
+    }
     if (gen !== mutationGen) {
       // 若本次是必要回读且期间出现新写入，保留回读义务待写队列排空后再读
       if (opts.reconcileSwitch) mustReconcileSwitch = true;
+      if (opts.reconcileSettings) mustReconcileSettings = true;
       if (opts.reconciledError) {
         mustReconcileError = true;
         mustReconcileErrorMsg = opts.reconciledError;
@@ -457,8 +465,9 @@ async function refresh(silent = false, opts = {}) {
     });
     state.appsTotal = Number(res.appsTotal) || res.apps.length;
 
-    // 仅在真正接受快照后才清除必要回读标志
+    // 仅在真正接受最新设置与最新写代次的快照后才清除必要回读标志
     if (opts.reconcileSwitch) mustReconcileSwitch = false;
+    if (opts.reconcileSettings) mustReconcileSettings = false;
     if (opts.reconciledError) {
       mustReconcileError = false;
       mustReconcileErrorMsg = '';
@@ -470,6 +479,16 @@ async function refresh(silent = false, opts = {}) {
     const code = e && e.message ? e.message : 'status_failed';
     console.error('vol status failed:', code);
     if (seq === refreshSeq) {
+      // 若期间发生新写入或设置变更，该失败属于过期读取，保留必要回读义务不清除
+      if (gen !== mutationGen || sVer !== settingsVer) {
+        if (opts.reconcileSwitch) mustReconcileSwitch = true;
+        if (opts.reconcileSettings || sVer !== settingsVer) mustReconcileSettings = true;
+        if (opts.reconciledError) {
+          mustReconcileError = true;
+          mustReconcileErrorMsg = opts.reconciledError;
+        }
+        return;
+      }
       if (!state.ready) state.initFailed = true;
       if (opts.reconciledError) {
         mustReconcileError = false;
@@ -486,6 +505,13 @@ async function refresh(silent = false, opts = {}) {
           '输出设备已切换但同步新状态失败，请点击刷新',
           'Output switched but state sync failed; tap Refresh'
         );
+      } else if (opts.reconcileSettings) {
+        mustReconcileSettings = false;
+        state.error = helperErrorText(
+          code,
+          '设置已变更但同步状态失败，请点击刷新',
+          'Settings updated but state sync failed; tap Refresh'
+        );
       } else if (!silent || !state.ready) {
         state.error = helperErrorText(
           code,
@@ -499,7 +525,7 @@ async function refresh(silent = false, opts = {}) {
       statusInFlight = false;
       state.loading = false;
       draw();
-      if (!hasPendingMutations() && (mustReconcileSwitch || mustReconcileError || pendingDrainRefresh)) {
+      if (!hasPendingMutations() && (mustReconcileSwitch || mustReconcileSettings || mustReconcileError || pendingDrainRefresh)) {
         schedulePostDrainReconcile();
       }
     }
@@ -508,7 +534,7 @@ async function refresh(silent = false, opts = {}) {
 
 function schedulePostDrainReconcile() {
   if (hasPendingMutations()) return;
-  if (!mustReconcileError && !mustReconcileSwitch && !pendingDrainRefresh) return;
+  if (!mustReconcileError && !mustReconcileSwitch && !mustReconcileSettings && !pendingDrainRefresh) return;
 
   if (postSwitchTimer) {
     clearTimeout(postSwitchTimer);
@@ -520,13 +546,15 @@ function schedulePostDrainReconcile() {
     if (hasPendingMutations()) return;
     const errMsg = mustReconcileError ? mustReconcileErrorMsg : '';
     const isSwitch = mustReconcileSwitch;
+    const isSettings = mustReconcileSettings;
     const isPlain = pendingDrainRefresh;
-    if (!errMsg && !isSwitch && !isPlain) return;
+    if (!errMsg && !isSwitch && !isSettings && !isPlain) return;
     pendingDrainRefresh = false;
     refresh(true, {
       force: true,
       reconciledError: errMsg || '',
       reconcileSwitch: isSwitch,
+      reconcileSettings: isSettings,
     });
   };
 
@@ -674,10 +702,19 @@ desk.on('act', ({ act, text }) => {
     const wantUnmuted = text === '1' ? true : text === '0' ? false : state.master.mute;
     const targetMute = !wantUnmuted;
     state.master.mute = targetMute;
+    if (!targetMute && !pendingSliders.master) {
+      state.master.vol = state.master.confirmedVol;
+    }
     state.error = '';
     draw();
     flushPendingSlider('master');
     enqueueMutation(`mastermute:${ep}`, `mastermute ${targetMute ? '1' : '0'}${endpointSuffix(ep)}`, {
+      onSuccess: () => {
+        if (state.endpointId === ep && !pendingSliders.master && !mutationQueue.some((x) => x.key === `master:${ep}`)) {
+          state.master.vol = state.master.confirmedVol;
+          draw();
+        }
+      },
       onError: (code) => handleMutationFailure(code, '切换静音失败，已同步当前状态', 'Failed to toggle mute; state synced'),
     });
     return;
@@ -689,10 +726,19 @@ desk.on('act', ({ act, text }) => {
     const ep = state.endpointId;
     const targetMute = text === '1';
     state.master.mute = targetMute;
+    if (!targetMute && !pendingSliders.master) {
+      state.master.vol = state.master.confirmedVol;
+    }
     state.error = '';
     draw();
     flushPendingSlider('master');
     enqueueMutation(`mastermute:${ep}`, `mastermute ${targetMute ? '1' : '0'}${endpointSuffix(ep)}`, {
+      onSuccess: () => {
+        if (state.endpointId === ep && !pendingSliders.master && !mutationQueue.some((x) => x.key === `master:${ep}`)) {
+          state.master.vol = state.master.confirmedVol;
+          draw();
+        }
+      },
       onError: (code) => handleMutationFailure(code, '切换静音失败，已同步当前状态', 'Failed to toggle mute; state synced'),
     });
     return;
@@ -719,10 +765,10 @@ desk.on('act', ({ act, text }) => {
     scheduleSlider('master', () => {
       enqueueMutation(`master:${ep}`, cmd, {
         onSuccess: () => {
-          if (v > 0 && state.endpointId === ep) {
-            state.master.confirmedVol = v;
+          if (state.endpointId === ep) {
+            if (v > 0) state.master.confirmedVol = v;
             if (!pendingSliders.master && !mutationQueue.some((x) => x.key === `master:${ep}`)) {
-              state.master.vol = v;
+              state.master.vol = state.master.confirmedVol;
               draw();
             }
           }
@@ -758,12 +804,12 @@ desk.on('act', ({ act, text }) => {
     scheduleSlider(`app:${appKey}`, () => {
       enqueueMutation(`app:${ep}:${appKey}`, cmd, {
         onSuccess: () => {
-          if (v > 0 && state.endpointId === ep) {
+          if (state.endpointId === ep) {
             const cur = state.apps.find((a) => a.key === appKey);
             if (cur) {
-              cur.confirmedVol = v;
+              if (v > 0) cur.confirmedVol = v;
               if (!pendingSliders[`app:${appKey}`] && !mutationQueue.some((x) => x.key === `app:${ep}:${appKey}`)) {
-                cur.vol = v;
+                cur.vol = cur.confirmedVol;
                 draw();
               }
             }
@@ -782,7 +828,15 @@ desk.on('set', () => {
   lastSessionsSetting = nextSessions;
   lastSyncCallsSetting = nextSyncCalls;
   draw();
-  if (needReload) refresh(true);
+  if (needReload) {
+    settingsVer += 1;
+    mustReconcileSettings = true;
+    if (hasPendingMutations()) {
+      schedulePostDrainReconcile();
+    } else {
+      refresh(true, { force: true, reconcileSettings: true });
+    }
+  }
 });
 
 desk.on('theme', () => draw());

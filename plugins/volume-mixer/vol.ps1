@@ -174,7 +174,7 @@ public static class DeskGlazeVolCtl
                 PropVariantClear(ref pvName);
             }
 
-            // PKEY_AudioEndpoint_FormFactor: 3=Headphones, 5=Headset, 9=Handset
+            // PKEY_AudioEndpoint_FormFactor: 3=Headphones, 5=Headset, 6=Handset
             var pkForm = new PROPERTYKEY { fmtid = new Guid("1da5d803-d492-4edd-8c23-e0c0ffee7f0e"), pid = 0 };
             PROPVARIANT pvForm;
             if (ps.GetValue(ref pkForm, out pvForm) >= 0)
@@ -182,7 +182,7 @@ public static class DeskGlazeVolCtl
                 if (pvForm.vt == 19)
                 {
                     uint ff = (uint)(pvForm.p.ToInt64() & 0xFFFFFFFFL);
-                    if (ff == 3 || ff == 5 || ff == 9) kind = "headset";
+                    if (ff == 3 || ff == 5 || ff == 6) kind = "headset";
                 }
                 PropVariantClear(ref pvForm);
             }
@@ -423,22 +423,29 @@ public static class DeskGlazeVolCtl
             }
         }
 
-        var apps = new List<AppGroup>();
+        var nonSysApps = new List<AppGroup>();
+        AppGroup sysApp = null;
         foreach (var g in groups.Values)
         {
-            if (activeOnly && !g.Active && !g.Sys) continue;
-            apps.Add(g);
+            if (g.Sys)
+            {
+                sysApp = g;
+                continue;
+            }
+            if (activeOnly && !g.Active) continue;
+            nonSysApps.Add(g);
         }
-        apps.Sort((a, b) =>
+        nonSysApps.Sort((a, b) =>
         {
-            int c = a.Sys.CompareTo(b.Sys);
-            if (c != 0) return c;
-            c = b.Active.CompareTo(a.Active);
+            int c = b.Active.CompareTo(a.Active);
             if (c != 0) return c;
             return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
         });
-        int appsTotal = apps.Count;
-        if (apps.Count > 60) apps = apps.GetRange(0, 60);
+        int appsTotal = nonSysApps.Count + (sysApp != null ? 1 : 0);
+        int maxNonSys = sysApp != null ? 59 : 60;
+        if (nonSysApps.Count > maxNonSys) nonSysApps = nonSysApps.GetRange(0, maxNonSys);
+        var apps = new List<AppGroup>(nonSysApps);
+        if (sysApp != null) apps.Add(sysApp);
 
         // Enforce strict UTF-8 byte budget (< 64 KB DeskGlaze pipe limit) without truncating keys or device IDs
         var sb = new StringBuilder();
