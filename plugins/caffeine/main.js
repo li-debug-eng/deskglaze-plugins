@@ -363,6 +363,11 @@ async function refreshPlans(silent = false, opts = {}) {
     const code = e && e.message ? e.message : 'status_failed';
     console.error('caff status failed:', code);
     if (seq === planRefreshSeq) {
+      if (gen !== planGen) {
+        if (opts.reconcilePlan) mustReconcilePlan = true;
+        if (opts.reconciledError) mustReconcilePlanError = opts.reconciledError;
+        return;
+      }
       if (!state.plansLoaded) state.plansLoadFailed = true;
       state.pendingGuid = '';
       if (opts.reconciledError) {

@@ -77,9 +77,16 @@ public static class DeskGlazeCaffCtl
     {
         Guid activeGuid = Guid.Empty;
         IntPtr pActive;
-        if (PowerGetActiveScheme(IntPtr.Zero, out pActive) == 0 && pActive != IntPtr.Zero)
+        if (PowerGetActiveScheme(IntPtr.Zero, out pActive) != 0 || pActive == IntPtr.Zero)
+        {
+            return "{\"ok\":false,\"error\":\"power_active_failed\"}";
+        }
+        try
         {
             activeGuid = (Guid)Marshal.PtrToStructure(pActive, typeof(Guid));
+        }
+        finally
+        {
             LocalFree(pActive);
         }
 
@@ -91,7 +98,10 @@ public static class DeskGlazeCaffCtl
             byte[] buf = new byte[16];
             uint res = PowerEnumerate(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, ACCESS_SCHEME, idx, buf, ref sz);
             if (res == 259) break;
-            if (res != 0 || sz < 16) continue;
+            if (res != 0 || sz < 16)
+            {
+                return "{\"ok\":false,\"error\":\"power_enum_failed\"}";
+            }
             Guid g = new Guid(buf);
             if (!seen.Add(g)) continue;
             string fname = ReadFriendlyName(g).Trim();
