@@ -1,6 +1,9 @@
 // DeskGlaze 防息屏（Keep Awake）+ 电源计划快切插件（纯本地运行，不联网）
 const EN = desk.lang === 'en';
 const PS = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{dir}\\caff.ps1"';
+const PULSE_MS = 20000;
+const RETRY_PULSE_MS = 5000;
+const GUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 const PRESETS = [
   { key: '30m', mins: 30, zh: '30 分钟', en: '30 min' },
@@ -35,17 +38,34 @@ if (saved.enabled && saved.untilTs > 0 && saved.untilTs <= Date.now()) {
 
 const state = {
   enabled: !!saved.enabled,
+  pulseStatus: saved.enabled ? 'pending' : 'idle', // idle | pending | ok | error
+  pulseFailCount: 0,
+  pulseError: '',
   untilTs: Number(saved.untilTs) || 0,
   totalMs: Number(saved.totalMs) || 0,
   preset: saved.preset || '30m',
   plans: [],
   activeGuid: '',
+  planError: '',
   loading: false,
   shown: false,
 };
 
 let tickTimer = 0;
 let pulseTimer = 0;
+let retryPulseTimer = 0;
+let pulseInFlight = false;
+let pulseRerun = false;
+let pulseSession = 0;
+
+let planGen = 0;
+let planRefreshSeq = 0;
+let planStatusInFlight = false;
+let planQueueRunning = false;
+let queuedPlanGuid = '';
+let pendingPlanRefresh = false;
+let pendingPlanError = '';
+let lastTileSub = '';
 
 function saveState() {
   desk.storage.set('caffeine', {
@@ -87,39 +107,51 @@ function shortRemain(ms) {
   return t(`剩 ${mins} 分钟`, `${mins}m left`);
 }
 
+function computeTileSub(now) {
+  if (!state.enabled) return activePlanName();
+  if (state.pulseStatus === 'pending') return t('正在启用…', 'Activating…');
+  if (state.pulseStatus === 'error') return t('心跳失败', 'Pulse failed');
+  if (state.untilTs > 0) return shortRemain(Math.max(0, state.untilTs - now));
+  return t('保持唤醒中', 'Keeping awake');
+}
+
+function hasPendingPlanWrites() {
+  return planQueueRunning || !!queuedPlanGuid;
+}
+
 function draw(includePanel = true) {
   const now = Date.now();
   const timed = state.enabled && state.untilTs > 0;
   const leftMs = timed ? Math.max(0, state.untilTs - now) : 0;
+  const confirmedActive = state.enabled && state.pulseStatus === 'ok';
 
-  const tileSub = state.enabled
-    ? (timed ? shortRemain(leftMs) : t('保持唤醒中', 'Keeping awake'))
-    : activePlanName();
+  const tileSub = computeTileSub(now);
+  lastTileSub = tileSub;
 
   desk.control({
     text: tileSub,
-    icon: 'EC32',
-    check: state.enabled,
+    icon: state.pulseStatus === 'error' ? 'E7BA' : 'EC32',
+    check: confirmedActive,
     act: 'toggle',
   });
 
   if (desk.settings.bar !== '0') {
+    // 顶栏不硬编码固定颜色，兼容浅色/深色/透明顶栏及 look_bar_ink 设置
     desk.bar({
-      icon: 'EC32',
-      text: '',
-      color: state.enabled ? 'FF9F0A' : undefined,
+      icon: state.pulseStatus === 'error' ? 'E7BA' : 'EC32',
+      text: confirmedActive ? (timed ? formatRemain(leftMs) : '') : '',
     });
   } else {
     desk.bar(null);
   }
 
-  // 灵动岛状态指示：passive 等级缩成旁边小圆点，不抢占音乐歌词主胶囊
-  if (state.enabled && desk.settings.island !== '0') {
+  // 灵动岛状态指示：仅在心跳已确认生效后上岛，passive 等级不抢占音乐歌词主胶囊
+  if (confirmedActive && desk.settings.island !== '0') {
     const isle = {
       text: timed ? t(`防息屏 ${formatRemain(leftMs)}`, `Awake ${formatRemain(leftMs)}`) : t('防息屏已开启', 'Keeping awake'),
       sub: desk.settings.keep_display === '0' ? t('仅阻止休眠', 'Sleep prevented') : t('阻止息屏与休眠', 'Display & sleep prevented'),
       icon: 'EC32',
-      color: 'FF9F0A',
+      color: desk.dark ? '#FFB340' : '#B45309',
       level: 'passive',
     };
     if (timed && state.totalMs > 0) {
@@ -142,11 +174,28 @@ function draw(includePanel = true) {
     open: ':control',
   });
 
-  const swSub = !state.enabled
-    ? t('开启后阻止自动息屏与休眠', 'Prevent display sleep & standby')
-    : timed
-      ? t(`剩余 ${formatRemain(leftMs)} · 到时自动关闭`, `${formatRemain(leftMs)} remaining`)
-      : t('持续生效中 · 需手动关闭', 'Active indefinitely');
+  const activeErr = state.pulseError || state.planError;
+  if (activeErr) {
+    els.push({
+      tag: 'row',
+      text: activeErr,
+      icon: 'E7BA',
+      bold: true,
+    });
+  }
+
+  let swSub;
+  if (!state.enabled) {
+    swSub = t('开启后阻止自动息屏与休眠', 'Prevent display sleep & standby');
+  } else if (state.pulseStatus === 'pending') {
+    swSub = t('正在确认防息屏状态…', 'Confirming keep-awake pulse…');
+  } else if (state.pulseStatus === 'error') {
+    swSub = t('防息屏心跳未确认，保护可能未生效', 'Keep-awake pulse failed; protection unconfirmed');
+  } else if (timed) {
+    swSub = t(`剩余 ${formatRemain(leftMs)} · 到时自动关闭`, `${formatRemain(leftMs)} remaining`);
+  } else {
+    swSub = t('持续生效中 · 需手动关闭', 'Active indefinitely');
+  }
 
   els.push({
     tag: 'switch',
@@ -156,7 +205,6 @@ function draw(includePanel = true) {
     check: state.enabled,
     act: 'power',
     bold: true,
-    color: state.enabled ? 'FF9F0A' : undefined,
   });
 
   els.push({
@@ -176,17 +224,16 @@ function draw(includePanel = true) {
   if (state.plans.length === 0) {
     els.push({ tag: 'text', text: t('未读取到电源计划', 'No power plans found'), dim: true });
   } else {
-    state.plans.forEach((p, idx) => {
-      const row = {
+    state.plans.slice(0, 32).forEach((p, idx) => {
+      els.push({
         tag: 'row',
         text: p.name,
         right: p.active ? t('当前', 'Active') : t('切换', 'Use'),
         icon: planIcon(p.name),
         bold: !!p.active,
+        check: !!p.active,
         act: `plan:${idx}`,
-      };
-      if (p.active) row.color = '0A84FF';
-      els.push(row);
+      });
     });
   }
 
@@ -202,40 +249,157 @@ function draw(includePanel = true) {
   desk.panel(els);
 }
 
-async function runCaff(args, timeout = 10) {
+async function runCaff(args, kind = 'mutation', timeout = 10) {
   const out = await desk.run(`${PS} ${args}`, { timeout });
-  const line = out.trim().split(/\r?\n/).pop() || '{}';
-  return JSON.parse(line);
+  const lines = String(out || '').trim().split(/\r?\n/).filter(Boolean);
+  if (lines.length === 0) {
+    throw new Error('empty_output');
+  }
+  const res = JSON.parse(lines[lines.length - 1]);
+  if (!res || typeof res !== 'object') {
+    throw new Error('invalid_json');
+  }
+  if (kind === 'mutation') {
+    if (res.ok !== true) {
+      throw new Error(res.error || 'command_failed');
+    }
+  } else if (kind === 'status') {
+    if (!Array.isArray(res.plans)) {
+      throw new Error('invalid_status');
+    }
+  }
+  return res;
 }
 
-async function refreshPlans(silent = false) {
+async function refreshPlans(silent = false, opts = {}) {
+  if (!opts.force && hasPendingPlanWrites()) {
+    pendingPlanRefresh = true;
+    return;
+  }
+  if (silent && !opts.force && planStatusInFlight) return;
+
+  const seq = ++planRefreshSeq;
+  const gen = planGen;
+  planStatusInFlight = true;
   if (!silent) {
     state.loading = true;
+    if (!opts.reconciledError) state.planError = '';
     draw(true);
   }
   try {
-    const res = await runCaff('status', 10);
-    if (Array.isArray(res.plans)) state.plans = res.plans;
-    if (res.active) state.activeGuid = res.active;
+    const res = await runCaff('status', 'status', 10);
+    if (seq !== planRefreshSeq) return;
+    if (gen !== planGen) return;
+    if (!opts.force && hasPendingPlanWrites()) return;
+
+    state.plans = res.plans.slice(0, 32);
+    state.activeGuid = typeof res.active === 'string' ? res.active : '';
+    state.planError = opts.reconciledError || '';
   } catch (e) {
-    console.error('caff status failed:', e);
+    console.error('caff status failed:', e && e.message ? e.message : e);
+    if (seq === planRefreshSeq) {
+      if (opts.reconciledError) {
+        state.planError = t('切换电源计划失败且无法同步状态，请点击刷新', 'Plan switch failed and sync failed; tap Refresh');
+      } else if (!silent) {
+        state.planError = t('读取电源计划失败，请重试', 'Failed to load power plans; please retry');
+      }
+    }
   } finally {
-    state.loading = false;
-    draw(true);
+    if (seq === planRefreshSeq) {
+      planStatusInFlight = false;
+      state.loading = false;
+      draw(true);
+    }
   }
 }
 
-function sendPulse() {
+async function drainPlanQueue() {
+  if (planQueueRunning) return;
+  planQueueRunning = true;
+  try {
+    while (queuedPlanGuid) {
+      const guid = queuedPlanGuid;
+      queuedPlanGuid = '';
+      try {
+        await runCaff(`plan ${guid}`, 'mutation', 10);
+        if (!pendingPlanError) state.planError = '';
+        pendingPlanRefresh = true;
+      } catch (e) {
+        console.error('switch plan failed:', e && e.message ? e.message : e);
+        pendingPlanError = t('切换电源计划失败，已同步当前状态', 'Failed to switch power plan; state synced');
+        state.planError = t('切换电源计划失败，正在同步当前状态…', 'Failed to switch power plan; syncing state…');
+        draw(true);
+      }
+    }
+  } finally {
+    planQueueRunning = false;
+    if (!hasPendingPlanWrites() && (pendingPlanError || pendingPlanRefresh)) {
+      const errMsg = pendingPlanError;
+      pendingPlanError = '';
+      pendingPlanRefresh = false;
+      refreshPlans(true, { force: true, reconciledError: errMsg });
+    }
+  }
+}
+
+function enqueuePlanSwitch(guid) {
+  queuedPlanGuid = guid;
+  drainPlanQueue();
+}
+
+async function sendPulse() {
   if (!state.enabled) return;
+  if (pulseInFlight) {
+    pulseRerun = true;
+    return;
+  }
+  if (retryPulseTimer) {
+    clearTimeout(retryPulseTimer);
+    retryPulseTimer = 0;
+  }
+  const session = pulseSession;
   const keepDisp = desk.settings.keep_display === '0' ? '0' : '1';
-  runCaff(`pulse ${keepDisp}`, 8).catch((e) => console.error('caff pulse failed:', e));
+  pulseInFlight = true;
+  try {
+    await runCaff(`pulse ${keepDisp}`, 'mutation', 8);
+    if (session !== pulseSession || !state.enabled) return;
+    state.pulseStatus = 'ok';
+    state.pulseFailCount = 0;
+    state.pulseError = '';
+    draw(true);
+  } catch (e) {
+    console.error('caff pulse failed:', e && e.message ? e.message : e);
+    if (session !== pulseSession || !state.enabled) return;
+    state.pulseFailCount += 1;
+    state.pulseStatus = 'error';
+    state.pulseError = state.pulseFailCount >= 3
+      ? t('防息屏心跳连续失败，保护可能未生效', 'Keep-awake pulse failed repeatedly; protection unconfirmed')
+      : t('防息屏心跳失败，正在重试…', 'Keep-awake pulse failed; retrying…');
+    draw(true);
+    if (state.pulseFailCount < 3 && !retryPulseTimer) {
+      retryPulseTimer = setTimeout(() => {
+        retryPulseTimer = 0;
+        if (session === pulseSession && state.enabled) sendPulse();
+      }, RETRY_PULSE_MS);
+    }
+  } finally {
+    pulseInFlight = false;
+    if (pulseRerun && session === pulseSession && state.enabled) {
+      pulseRerun = false;
+      sendPulse();
+    } else {
+      pulseRerun = false;
+    }
+  }
 }
 
 function syncTimers() {
   clearInterval(pulseTimer);
   clearInterval(tickTimer);
+  if (retryPulseTimer) clearTimeout(retryPulseTimer);
   pulseTimer = 0;
   tickTimer = 0;
+  retryPulseTimer = 0;
 
   if (!state.enabled) return;
 
@@ -247,16 +411,17 @@ function syncTimers() {
       return;
     }
     sendPulse();
-  }, 30000);
+  }, PULSE_MS);
 
   if (state.untilTs > 0) {
     tickTimer = setInterval(() => {
       if (!state.enabled) return;
-      if (Date.now() >= state.untilTs) {
+      const now = Date.now();
+      if (now >= state.untilTs) {
         finishExpired();
       } else if (state.shown) {
         draw(true);
-      } else if (desk.settings.island !== '0') {
+      } else if (desk.settings.island !== '0' || desk.settings.bar !== '0' || computeTileSub(now) !== lastTileSub) {
         draw(false);
       }
     }, 1000);
@@ -264,7 +429,11 @@ function syncTimers() {
 }
 
 function finishExpired() {
+  pulseSession += 1;
   state.enabled = false;
+  state.pulseStatus = 'idle';
+  state.pulseFailCount = 0;
+  state.pulseError = '';
   state.untilTs = 0;
   state.totalMs = 0;
   saveState();
@@ -278,8 +447,12 @@ function finishExpired() {
 }
 
 function setEnabled(on) {
+  pulseSession += 1;
   state.enabled = !!on;
+  state.pulseFailCount = 0;
+  state.pulseError = '';
   if (state.enabled) {
+    state.pulseStatus = 'pending';
     const p = presetByKey(state.preset);
     if (p.mins > 0) {
       state.totalMs = p.mins * 60 * 1000;
@@ -289,6 +462,7 @@ function setEnabled(on) {
       state.untilTs = 0;
     }
   } else {
+    state.pulseStatus = 'idle';
     state.untilTs = 0;
     state.totalMs = 0;
   }
@@ -321,20 +495,26 @@ desk.on('act', ({ act, text }) => {
     return;
   }
   if (act === 'refresh') {
-    refreshPlans(false);
+    if (hasPendingPlanWrites()) {
+      pendingPlanRefresh = true;
+      state.loading = true;
+      draw(true);
+    } else {
+      refreshPlans(false);
+    }
     return;
   }
   if (act && act.startsWith('plan:')) {
     const idx = Number(act.slice(5));
     const plan = state.plans[idx];
     if (!plan || plan.active) return;
-    if (!/^[0-9a-fA-F-]{36}$/.test(plan.guid)) return;
+    if (!GUID_RE.test(plan.guid)) return;
+    planGen += 1;
     state.plans.forEach((p, i) => { p.active = i === idx; });
     state.activeGuid = plan.guid;
+    state.planError = '';
     draw(true);
-    runCaff(`plan ${plan.guid}`, 10)
-      .then(() => setTimeout(() => refreshPlans(true), 250))
-      .catch((e) => console.error('switch plan failed:', e));
+    enqueuePlanSwitch(plan.guid);
   }
 });
 
@@ -343,9 +523,15 @@ desk.on('set', () => {
   draw(true);
 });
 
+desk.on('theme', () => draw(true));
+
 desk.on('show', () => {
   state.shown = true;
-  refreshPlans(false);
+  if (!hasPendingPlanWrites()) {
+    refreshPlans(false);
+  } else {
+    pendingPlanRefresh = true;
+  }
 });
 
 desk.on('hide', () => {

@@ -85,7 +85,7 @@ public static class DeskGlazeCaffCtl
 
         var plans = new List<Tuple<Guid, string, bool>>();
         var seen = new HashSet<Guid>();
-        for (uint idx = 0; idx < 64; idx++)
+        for (uint idx = 0; idx < 64 && plans.Count < 32; idx++)
         {
             uint sz = 16;
             byte[] buf = new byte[16];
@@ -94,7 +94,9 @@ public static class DeskGlazeCaffCtl
             if (res != 0 || sz < 16) continue;
             Guid g = new Guid(buf);
             if (!seen.Add(g)) continue;
-            plans.Add(Tuple.Create(g, ReadFriendlyName(g), g == activeGuid));
+            string fname = ReadFriendlyName(g).Trim();
+            if (fname.Length > 80) fname = fname.Substring(0, 80);
+            plans.Add(Tuple.Create(g, fname, g == activeGuid));
         }
 
         var sb = new StringBuilder();
