@@ -11,7 +11,8 @@ const B64U_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567
 
 let pendingKill = null; // { token, pid, port, name, fullName, addr, startTicks, expiresAt }
 let lastKillNotice = '';
-let cachedIps = []; // 供面板展开查看全部网卡 IP
+let cachedIps = []; // 供面板展开查看已返回的网卡 IP
+let cachedIpsTotal = 0;
 let killSeq = 0;
 const inFlight = {};
 const armedCandidates = {}; // token -> candidate
@@ -91,7 +92,7 @@ function drawPanel() {
       text: t('确认结束进程', 'Confirm Termination'),
       icon: 'E7BA',
     });
-    // 分行展示进程名、PID 和端口，避免超长进程名挤掉 PID 与端口
+    // 进程名、PID、端口各自独立成行，避免长进程名或长 IPv6 地址遮挡 PID/端口
     els.push({
       tag: 'row',
       text: pendingKill.name,
@@ -101,8 +102,14 @@ function drawPanel() {
     });
     els.push({
       tag: 'row',
-      text: `PID ${pendingKill.pid}  ·  ${pendingKill.addr}:${pendingKill.port}`,
-      sub: t('同时复检当前用户、桌面会话、关键进程标记与端口归属', 'Re-validates owner, session, critical flag & port'),
+      text: `PID ${pendingKill.pid}`,
+      sub: t('将复检当前用户、桌面会话与系统关键进程标记', 'Re-validates owner, session & critical process flag'),
+      icon: 'E8D7',
+    });
+    els.push({
+      tag: 'row',
+      text: t(`端口 :${pendingKill.port}`, `Port :${pendingKill.port}`),
+      sub: `${pendingKill.addr} · ${t('TCP 监听地址（确认时复检端口归属）', 'TCP listener (port ownership re-checked)')}`,
       icon: 'E968',
     });
     els.push({
@@ -130,12 +137,22 @@ function drawPanel() {
       text: t('本机网络地址', 'Local Network Addresses'),
       icon: 'E968',
     });
-    for (const x of cachedIps.slice(0, 16)) {
+    for (const x of cachedIps) {
       els.push({
         tag: 'row',
         text: x.ip,
         sub: `${x.iface} · IPv${x.v || 4}`,
         icon: 'E968',
+      });
+    }
+    if (cachedIpsTotal > cachedIps.length) {
+      els.push({
+        tag: 'text',
+        text: t(
+          `仅显示前 ${cachedIps.length} 个（共检测到 ${cachedIpsTotal} 个，上限 24 个，可用 ip4 / ip6 筛选）`,
+          `Showing first ${cachedIps.length} of ${cachedIpsTotal} (capped at 24; use ip4 / ip6 to filter)`
+        ),
+        dim: true,
       });
     }
     els.push({ tag: 'gap' });
@@ -738,7 +755,9 @@ desk.on('search', async ({ q }) => {
     try {
       const res = await runDev(`ip ${fam}`, 8, `ip:${fam}`);
       if (res.ok !== true || !Array.isArray(res.ips)) return helperFailureRow(res.error);
+      const total = Number(res.total) || res.ips.length;
       cachedIps = res.ips;
+      cachedIpsTotal = total;
       if (res.ips.length === 0) {
         return [{
           text: lo === 'ip6'
@@ -747,18 +766,21 @@ desk.on('search', async ({ q }) => {
           icon: 'E968',
         }];
       }
-      const total = Number(res.total) || res.ips.length;
-      const limit = total > 6 ? 5 : 6;
+      const hasOverflow = total > 6 || res.ips.length > 6;
+      const limit = hasOverflow ? 5 : 6;
       const items = res.ips.slice(0, limit).map((x) => ({
         text: x.ip,
         sub: `${x.iface} · IPv${x.v || 4} · ${t('回车复制 IP', 'Enter to copy IP')}`,
         icon: 'E968',
         copy: x.ip,
       }));
-      if (total > 6) {
+      if (hasOverflow) {
         drawPanel();
+        const moreTitle = total > res.ips.length
+          ? t(`查看前 ${res.ips.length} / ${total} 个网络地址`, `View ${res.ips.length} of ${total} addresses`)
+          : t(`查看全部 ${res.ips.length} 个网络地址`, `View all ${res.ips.length} addresses`);
         items.push({
-          text: t(`查看全部 ${total} 个网络地址`, `View all ${total} addresses`),
+          text: moreTitle,
           sub: t('可用 ip4 / ip6 筛选，或回车在面板展开', 'Filter with ip4 / ip6 or open panel'),
           icon: 'E968',
           open: ':plugin:dev-search',

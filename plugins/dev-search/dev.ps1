@@ -28,7 +28,10 @@ public static class DeskGlazeDevCtl
     const int AF_INET = 2;
     const int AF_INET6 = 23;
     const int TCP_TABLE_OWNER_PID_LISTENER = 3;
+    const uint ERROR_NOT_SUPPORTED = 50;
     const uint ERROR_INSUFFICIENT_BUFFER = 122;
+    const uint ERROR_NO_DATA = 232;
+    const uint ERROR_NOT_FOUND = 1168;
     const uint PROCESS_TERMINATE = 0x0001;
     const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     const uint TOKEN_QUERY = 0x0008;
@@ -228,6 +231,8 @@ public static class DeskGlazeDevCtl
     {
         int size = 0;
         uint first = GetExtendedTcpTable(IntPtr.Zero, ref size, false, ipVersion, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        if (first == ERROR_NO_DATA || (ipVersion == AF_INET6 && (first == ERROR_NOT_SUPPORTED || first == ERROR_NOT_FOUND)))
+            return true;
         if (first != 0 && first != ERROR_INSUFFICIENT_BUFFER) return false;
         if (size <= 0) return true;
 
@@ -238,6 +243,7 @@ public static class DeskGlazeDevCtl
             {
                 uint res = GetExtendedTcpTable(buf, ref size, false, ipVersion, TCP_TABLE_OWNER_PID_LISTENER, 0);
                 if (res == ERROR_INSUFFICIENT_BUFFER) continue;
+                if (res == ERROR_NO_DATA) return true;
                 if (res != 0) return false;
 
                 int count = Marshal.ReadInt32(buf, 0);
@@ -267,7 +273,8 @@ public static class DeskGlazeDevCtl
                     {
                         int row = offset + i * rowSize;
                         Marshal.Copy(new IntPtr(buf.ToInt64() + row), addrBytes, 0, 16);
-                        uint scopeId = (uint)Marshal.ReadInt32(buf, row + 16);
+                        // MIB_TCP6ROW_OWNER_PID.dwLocalScopeId is stored in network byte order
+                        uint scopeId = (uint)IPAddress.NetworkToHostOrder(Marshal.ReadInt32(buf, row + 16));
                         int rawPort = Marshal.ReadInt32(buf, row + 20);
                         int pid = Marshal.ReadInt32(buf, row + 52);
                         int port = ((rawPort & 0xFF) << 8) | ((rawPort >> 8) & 0xFF);
@@ -292,7 +299,7 @@ public static class DeskGlazeDevCtl
         list = new List<ListenEntry>();
         bool ok4 = CollectListeners(AF_INET, list);
         bool ok6 = CollectListeners(AF_INET6, list);
-        return ok4 || ok6;
+        return ok4 && ok6;
     }
 
     static ProcMeta InspectProcess(int pid, SecurityIdentifier currentSid, uint currentSession, Dictionary<int, string> fallbackNameMap)
