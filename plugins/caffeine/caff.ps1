@@ -100,7 +100,7 @@ public static class DeskGlazeCaffCtl
         }
 
         var sb = new StringBuilder();
-        sb.Append("{\"active\":\"").Append(activeGuid.ToString()).Append("\",\"plans\":[");
+        sb.Append("{\"ok\":true,\"active\":\"").Append(activeGuid.ToString()).Append("\",\"plans\":[");
         for (int i = 0; i < plans.Count; i++)
         {
             if (i > 0) sb.Append(',');
@@ -127,25 +127,28 @@ public static class DeskGlazeCaffCtl
 }
 '@
 
-if (-not ('DeskGlazeCaffCtl' -as [type])) {
-    Add-Type -TypeDefinition $code -Language CSharp
-}
+try {
+    if (-not ('DeskGlazeCaffCtl' -as [type])) {
+        Add-Type -TypeDefinition $code -Language CSharp
+    }
 
-switch ($Cmd.ToLowerInvariant()) {
-    'status' {
-        [DeskGlazeCaffCtl]::GetStatus()
+    switch ($Cmd.ToLowerInvariant()) {
+        'status' {
+            [DeskGlazeCaffCtl]::GetStatus()
+        }
+        'pulse' {
+            $keep = ($Arg1 -ne '0')
+            $ok = [DeskGlazeCaffCtl]::Pulse($keep)
+            "{`"ok`":$($ok.ToString().ToLower())}"
+        }
+        'plan' {
+            $ok = [DeskGlazeCaffCtl]::SetPlan($Arg1)
+            "{`"ok`":$($ok.ToString().ToLower())}"
+        }
+        default {
+            '{"ok":false,"error":"usage"}'
+        }
     }
-    'pulse' {
-        $keep = ($Arg1 -ne '0')
-        $ok = [DeskGlazeCaffCtl]::Pulse($keep)
-        "{`"ok`":$($ok.ToString().ToLower())}"
-    }
-    'plan' {
-        $ok = [DeskGlazeCaffCtl]::SetPlan($Arg1)
-        "{`"ok`":$($ok.ToString().ToLower())}"
-    }
-    default {
-        '{"ok":false,"error":"usage"}'
-        exit 1
-    }
+} catch {
+    '{"ok":false,"error":"helper_unavailable"}'
 }
