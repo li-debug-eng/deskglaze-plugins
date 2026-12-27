@@ -4,7 +4,7 @@ const PS = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -F
 const MAX_APPS = 60;
 const MAX_OUTPUTS = 24;
 
-const APP_LABELS = {
+const APP_LABELS = Object.assign(Object.create(null), {
   cloudmusic: ['网易云音乐', 'NetEase Cloud Music'],
   qqmusic: ['QQ 音乐', 'QQ Music'],
   wechat: ['微信', 'WeChat'],
@@ -21,7 +21,7 @@ const APP_LABELS = {
   telegram: ['Telegram', 'Telegram'],
   vlc: ['VLC', 'VLC'],
   obs64: ['OBS Studio', 'OBS Studio'],
-};
+});
 
 const state = {
   ready: false,
@@ -82,7 +82,9 @@ function volIcon(vol, mute) {
 function localizedAppName(app) {
   if (app.sys) return t('系统声音', 'System Sounds');
   const k = String(app.key || '').toLowerCase();
-  if (APP_LABELS[k]) return EN ? APP_LABELS[k][1] : APP_LABELS[k][0];
+  if (Object.prototype.hasOwnProperty.call(APP_LABELS, k)) {
+    return EN ? APP_LABELS[k][1] : APP_LABELS[k][0];
+  }
   return app.name || app.key;
 }
 
@@ -448,6 +450,7 @@ async function refresh(silent = false, opts = {}) {
 
     state.ready = true;
     state.initFailed = false;
+    state.switchingOutput = hasQueuedOutput();
     state.hasEndpoint = !!res.hasEndpoint;
     state.masterAvailable = !!res.masterAvailable;
     state.endpointId = state.hasEndpoint && typeof res.endpointId === 'string' ? res.endpointId : '';
@@ -490,6 +493,12 @@ async function refresh(silent = false, opts = {}) {
         return;
       }
       if (!state.ready) state.initFailed = true;
+      if (state.switchingOutput && !hasQueuedOutput()) {
+        // 切换后回读失败：结束切换态展示刷新入口，但保持端点与主音量无效以防写错设备
+        state.switchingOutput = false;
+        state.endpointId = '';
+        state.masterAvailable = false;
+      }
       if (opts.reconciledError) {
         mustReconcileError = false;
         mustReconcileErrorMsg = '';
@@ -665,17 +674,17 @@ desk.on('act', ({ act, text }) => {
     lastSlideAt = 0;
     flushAllPendingSliders();
     const targetId = outDev.id;
+    // 切换开始即失效旧端点与旧主音量快照，直到新端点真实状态到达前禁止主音量/应用写入
     state.switchingOutput = true;
+    state.endpointId = '';
+    state.masterAvailable = false;
     state.apps = [];
     state.loading = true;
     state.error = '';
     draw();
     enqueueMutation('output', `output ${encodeArg(targetId)} ${syncCallsArg()}`, {
       onSuccess: () => {
-        // 仅在切换命令真正成功后才绑定新端点，且队列无更新的切换请求时解除禁用
-        state.endpointId = targetId;
-        state.hasEndpoint = true;
-        if (!hasQueuedOutput()) state.switchingOutput = false;
+        // 保持 switchingOutput 门控直到后续状态快照真正返回目标端点的音量与应用列表
         state.outputs.forEach((o) => {
           o.isDefault = o.id === targetId;
           o.allRolesDefault = o.id === targetId;
@@ -684,18 +693,19 @@ desk.on('act', ({ act, text }) => {
         draw();
       },
       onError: (code) => {
-        if (!hasQueuedOutput()) state.switchingOutput = false;
+        // 切换可能部分成功；继续保持门控直到恢复读取确认系统实际默认端点
         handleMutationFailure(code, '切换输出设备失败，已同步当前状态', 'Failed to switch output; state synced');
       },
     });
     return;
   }
 
-  if (state.switchingOutput || !state.hasEndpoint || !state.masterAvailable || !state.endpointId) {
+  if (state.switchingOutput || !state.hasEndpoint || !state.endpointId) {
     return;
   }
 
   if (act === 'toggle_mute') {
+    if (!state.masterAvailable) return;
     ++mutationGen;
     lastSlideAt = Date.now();
     const ep = state.endpointId;
@@ -721,6 +731,7 @@ desk.on('act', ({ act, text }) => {
   }
 
   if (act === 'master_mute') {
+    if (!state.masterAvailable) return;
     ++mutationGen;
     lastSlideAt = Date.now();
     const ep = state.endpointId;
@@ -745,6 +756,7 @@ desk.on('act', ({ act, text }) => {
   }
 
   if (act === 'master') {
+    if (!state.masterAvailable) return;
     ++mutationGen;
     lastSlideAt = Date.now();
     const ep = state.endpointId;
