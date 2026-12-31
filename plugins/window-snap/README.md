@@ -10,6 +10,22 @@
 - 右击顶栏图标可快速分屏、跨屏、撤销或恢复最近保存的四套布局。顶栏可只显示图标、附带应用名或隐藏。控制中心方块可快速居中，再点可还原有位置记录的窗口。
 - 「撤销上次分屏」按窗口保留一次移动前的位置，最多记忆 20 个窗口，重载后清空。
 
+## 自定义分屏
+
+在「插件设置」中编辑「自定义分屏」，或从面板点「在设置中编辑分屏」。点击输入框的建议可一键替换整组预设，包括默认 70/30 与居中、编程三区、带鱼屏 25/50/25、非对称 60/40 与顶部横条。选择「清空自定义分屏」或留空即可隐藏该区域。
+
+每项写成 `名称:左,上,宽,高`，用分号分隔。例如：
+
+```text
+左70%:0,0,70,100; 右30%:70,0,30,100; 居中80%:10,5,80,90
+```
+
+- 四个数都是当前屏幕可用区域的百分比，左、上从左上角算起。可写小数，数字后的 `%` 可省略。宽、高至少为 5%，区域不能超出屏幕。间距和顶栏、Dock 避让设置同样生效。
+- 支持中英文冒号、逗号和分号。名称可含冒号，如 `16:9 居中:10,5,80,90`。只写 `0,0,50,100` 会自动命名为「50×100%」。
+- 设置最多 300 个字符。面板按顺序显示前 8 个有效预设，并提示跳过的无效或超额项。右键菜单和快捷键 `custom_1` 至 `custom_4` 对应前 4 个有效预设，调整顺序后立即生效。
+
+自定义预设保存在本机插件设置中，工作区布局保存在本机插件存储中，重启电脑后均保留。撤销记录只存在内存中，重载插件或重启后清空。
+
 ## 工作区布局
 
 在布局名称框输入名称并按回车保存，留空或点「自动命名并保存」会生成「布局 N」。点击布局名称恢复，点击对应的删除按钮移除。最多保存 6 套，每套最多 24 个可见窗口，合计上限 64 KiB。存满后请先删除不需要的布局。
@@ -35,6 +51,10 @@ Assign shortcuts in the plugin details in DeskGlaze. No key combinations are res
 | `snap_br` | 右下四分屏 | Bottom-Right Quarter |
 | `move_next` | 移至下一块屏 | Move to Next Screen |
 | `undo_snap` | 撤销上次分屏 | Undo Last Snap |
+| `custom_1` | 自定义分屏 1 | Custom Snap 1 |
+| `custom_2` | 自定义分屏 2 | Custom Snap 2 |
+| `custom_3` | 自定义分屏 3 | Custom Snap 3 |
+| `custom_4` | 自定义分屏 4 | Custom Snap 4 |
 
 ## 权限与隐私 / Permissions and privacy
 
@@ -59,3 +79,19 @@ Window Snap uses native APIs in DeskGlaze 0.2.9 or later (API 11). It runs offli
 - Restore matches running windows once each by executable and title, preferring exact titles. Similar titles can cause mismatches. A disconnected screen falls back to the primary screen. The result shows how many windows were restored.
 
 API 11 supplies no maximized flag, so Window Snap estimates it from window bounds and recent actions. Before bounds arrive, it assumes the primary screen and centers moves on the destination. Layout capture and undo need known window positions. Apps may enforce their own size limits.
+
+## Custom snaps
+
+Open **Plugin Settings** or click **Edit custom snaps in Settings** in the panel. Click a suggestion under **Custom snaps** to replace the entire list with the default 70/30 split and center, three coding zones, ultrawide 25/50/25, or an asymmetric 60/40 split with a top strip. Choose **Clear custom snaps** or leave the field empty to hide the section.
+
+Enter each preset as `Name:x,y,width,height` and separate presets with semicolons.
+
+```text
+Left 70%:0,0,70,100; Right 30%:70,0,30,100; Center 80%:10,5,80,90
+```
+
+- All four numbers are percentages of the current screen’s work area. Measure x and y from its top-left corner. Decimals and optional `%` signs are accepted. Width and height must each be at least 5%, and the rectangle must fit inside the work area. Gap and bar/Dock avoidance settings apply.
+- Chinese punctuation works too. Names can contain colons, as in `16:9 Center:10,5,80,90`. Omit the name and colon to generate a label, e.g. `0,0,50,100` becomes **50×100%**.
+- The field holds up to 300 characters. The panel shows the first eight valid presets and reports skipped entries. The right-click menu and shortcuts `custom_1` through `custom_4` follow the first four valid presets in order. Reordering takes effect immediately.
+
+DeskGlaze saves custom presets in local plugin settings and layouts in local plugin storage. Both survive a reboot. Undo history lives in memory and clears when the plugin reloads or the computer restarts.

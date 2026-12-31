@@ -4,6 +4,7 @@ const ZH = /^zh\b/i.test(String(desk.lang || 'zh'));
 const t = (zh, en) => ZH ? zh : en;
 const NAME = t('窗口分屏', 'Window Snap');
 const ICON = 'E8A9';
+const CUSTOM_COMMANDS = ['custom_1', 'custom_2', 'custom_3', 'custom_4'];
 const COMMANDS = new Map([
   ['snap_left', t('左半屏', 'Snap Left')],
   ['snap_right', t('右半屏', 'Snap Right')],
@@ -15,8 +16,9 @@ const COMMANDS = new Map([
   ['snap_br', t('右下四分屏', 'Bottom-Right Quarter')],
   ['move_next', t('移至下一块屏', 'Move to Next Screen')],
   ['undo_snap', t('撤销上次分屏', 'Undo Last Snap')],
+  ...CUSTOM_COMMANDS.map((id, i) => [id, t('自定义分屏 ', 'Custom Snap ') + (i + 1)]),
 ]);
-const LIMIT_LAYOUTS = 6, LIMIT_WINDOWS = 24;
+const LIMIT_LAYOUTS = 6, LIMIT_WINDOWS = 24, LIMIT_CUSTOM = 8;
 const NO_WINDOW = t('没有可操作的窗口', 'No eligible window');
 const NO_SCREEN = t('无法获取屏幕信息', 'Screen information unavailable');
 const UNSUPPORTED = t('窗口管理不可用，请检查权限和版本', 'Check window permissions and API version');
@@ -43,6 +45,56 @@ function sanitizeLabel(value, max) {
   if (typeof value !== 'string') return '';
   const chars = Array.from(value.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, '').trim());
   return chars.length <= max ? chars.join('') : chars.slice(0, max - 1).join('') + '…';
+}
+
+function registerCustomHints() {
+  if (typeof desk.hints !== 'function') return;
+  try {
+    desk.hints('custom_presets', [
+      { label: t('默认：70/30 + 居中 80%', 'Default: 70/30 + 80% center'),
+        value: t('左70%:0,0,70,100; 右30%:70,0,30,100; 居中80%:10,5,80,90',
+          'Left 70%:0,0,70,100; Right 30%:70,0,30,100; Center 80%:10,5,80,90') },
+      { label: t('编程三区', 'Coding: 3 zones'),
+        value: t('代码:0,0,65,100; 预览:65,0,35,50; 终端:65,50,35,50',
+          'Code:0,0,65,100; Preview:65,0,35,50; Terminal:65,50,35,50') },
+      { label: t('带鱼屏 25/50/25', 'Ultrawide 25/50/25'),
+        value: t('左侧:0,0,25,100; 中间:25,0,50,100; 右侧:75,0,25,100',
+          'Left:0,0,25,100; Middle:25,0,50,100; Right:75,0,25,100') },
+      { label: t('非对称 60/40 + 顶部横条', 'Asymmetric 60/40 + top strip'),
+        value: t('左侧:0,0,60,100; 右上:60,0,40,45; 右下:60,45,40,55; 顶部:0,0,100,45',
+          'Left:0,0,60,100; Top right:60,0,40,45; Bottom right:60,45,40,55; Top:0,0,100,45') },
+      { label: t('清空自定义分屏', 'Clear custom snaps'), value: '' },
+    ]);
+  } catch {}
+}
+
+function parseCustomPresets(text) {
+  const presets = [];
+  let invalid = 0, overflow = 0;
+  for (const part of text.split(/[;；\r\n]+/)) {
+    const entry = part.trim();
+    if (!entry) continue;
+    const colon = Math.max(entry.lastIndexOf(':'), entry.lastIndexOf('：'));
+    const rawName = colon < 0 ? '' : entry.slice(0, colon);
+    const fields = entry.slice(colon + 1).split(/[,，]/).map(s => s.trim().replace(/%$/, '').trim());
+    if (fields.length !== 4 || !fields.every(s => /^\d+(?:\.\d+)?$/.test(s))) {
+      invalid++;
+      continue;
+    }
+    const [x, y, w, h] = fields.map(Number);
+    if (![x, y, w, h].every(Number.isFinite) || x < 0 || x >= 100 || y < 0 || y >= 100 ||
+        w < 5 || h < 5 || x + w > 100.0001 || y + h > 100.0001) {
+      invalid++;
+      continue;
+    }
+    if (presets.length === LIMIT_CUSTOM) {
+      overflow++;
+      continue;
+    }
+    const name = sanitizeLabel(rawName, 16) || Math.round(w) + '×' + Math.round(h) + '%';
+    presets.push({ name, x, y, x2: Math.min(100, x + w), y2: Math.min(100, y + h) });
+  }
+  return { presets, invalid, overflow };
 }
 
 function identity(item) {
@@ -223,9 +275,28 @@ const GRIDS = new Map([
   ['two_left', [3, 1, 0, 0, 2]], ['two_right', [3, 1, 1, 0, 2]],
 ]);
 
+function screenGap(screen) {
+  return Math.round(clamp(Number(desk.settings?.gap) || 0, 0, 16) * screen.scale);
+}
+
+function customRect(preset, screen) {
+  const a = workArea(screen), gap = screenGap(screen);
+  function axis(origin, total, minSize, p1, p2) {
+    const edge = (pct, g) => Math.round((total - g) * pct / 100);
+    let g = gap;
+    while (g > 0 && edge(p2, g) - edge(p1, g) - g < minSize) g--;
+    const start = edge(p1, g) + g;
+    const len = clamp(edge(p2, g) - start, minSize, total);
+    return [clamp(origin + start, origin, origin + total - len), len];
+  }
+  const [x, w] = axis(a.x, a.w, 100, preset.x, preset.x2);
+  const [y, h] = axis(a.y, a.h, 80, preset.y, preset.y2);
+  return physical({ x, y, w, h });
+}
+
 function preset(act, screen) {
   const a = workArea(screen);
-  const gap = Math.round(clamp(Number(desk.settings?.gap) || 0, 0, 16) * screen.scale);
+  const gap = screenGap(screen);
   if (act === 'snap_center') {
     const pct = centerPct() / 100;
     const w = Math.min(Math.round(a.w * pct), Math.max(100, a.w - 2 * gap));
@@ -338,6 +409,7 @@ async function runWindowAction(act, arg) {
     return;
   }
   const source = screenFor(rect);
+  if (act === 'custom') return place(win, customRect(arg, source), source, 'custom');
   if (act === 'quick_center') {
     // The logical-to-physical round trip may shift an edge by a pixel.
     const centered = last?.action === 'snap_center' && last.undo && sameRect(rect, last.requested, Math.ceil(source.scale));
@@ -475,9 +547,24 @@ async function restoreLayout(layout) {
   return t('已恢复 ', 'Restored ') + restored + '/' + layout.windows.length + t(' 个窗口', ' windows');
 }
 
-// Untrusted titles, screen IDs and HWNDs are never embedded in action strings.
-let sequence = 0;
+// Keep names, screen IDs and HWNDs out of actions. Reserve custom_1 through custom_4 for shortcuts.
+let sequence = CUSTOM_COMMANDS.length;
 let layoutActions = Object.create(null), panelActions = Object.create(null);
+let customActions = Object.create(null);
+let customPresets = [], customInvalid = 0, customOverflow = 0;
+
+function syncCustomPresets() {
+  const { presets, invalid, overflow } = parseCustomPresets(String(desk.settings?.custom_presets ?? ''));
+  customPresets = presets;
+  customInvalid = invalid;
+  customOverflow = overflow;
+  customActions = Object.create(null);
+  for (const p of customPresets) {
+    p.act = 'custom_' + ++sequence;
+    customActions[p.act] = ['custom', p];
+  }
+}
+
 const layoutIds = new WeakMap();
 function layoutId(layout) {
   if (!layoutIds.has(layout)) layoutIds.set(layout, ++sequence);
@@ -490,6 +577,8 @@ function menu() {
     ...['snap_tl', 'snap_tr', 'snap_bl', 'snap_br'].map(item), { sep: true }];
   if (screens.length > 1) items.push(item('move_next'));
   items.push(item('undo_snap'));
+  if (customPresets.length) items.push({ sep: true });
+  for (const p of customPresets.slice(0, 4)) items.push({ text: p.name, act: p.act });
   layoutActions = Object.create(null);
   if (layouts.length) items.push({ sep: true });
   for (const [i, layout] of layouts.entries()) {
@@ -498,6 +587,8 @@ function menu() {
     layoutActions['delete_' + id] = ['delete', layout];
     if (i < 4) items.push({ text: t('恢复 · ', 'Restore · ') + layout.name, act: 'layout_' + id });
   }
+  // Leave room for the separator and Settings in the 30-item menu.
+  if (items.length > 28) items.length = 28;
   items.push({ sep: true }, { text: t('插件设置', 'Plugin Settings'), icon: 'E713', open: ':settings' });
   desk.menu(items);
 }
@@ -535,11 +626,26 @@ function panel() {
       button('third_center', t('中 ⅓', 'Middle ⅓')), button('third_right', t('右 ⅓', 'Right ⅓')), line,
       button('two_left', t('左 ⅔', 'Left ⅔')), button('two_right', t('右 ⅔', 'Right ⅔')));
   }
+  if (customPresets.length || customInvalid || customOverflow) {
+    items.push(title(t('自定义分屏', 'Custom snaps'), customPresets.length + '/' + LIMIT_CUSTOM));
+    customPresets.forEach((p, i) => {
+      if (i === 4) items.push(line);
+      items.push(button(p.act, p.name));
+    });
+    if (customInvalid || customOverflow) {
+      const skipped = [];
+      if (customInvalid) skipped.push(customInvalid + t(' 项无效', ' invalid'));
+      if (customOverflow) skipped.push(customOverflow + t(' 项超额', ' extra'));
+      items.push({ tag: 'text', size: 12, text: t('已跳过预设（', 'Skipped presets (') + skipped.join(t('、', ', ')) + t('）', ')') });
+    }
+    items.push(line, { tag: 'button', text: t('在设置中编辑分屏', 'Edit custom snaps in Settings'), open: ':settings' });
+  }
   panelActions = Object.create(null);
   if (screens.length > 1) {
     items.push(title(t('跨屏移动', 'Move to screen')), button('move_prev', t('上一块屏', 'Previous')),
       button('move_next', t('下一块屏', 'Next')), line);
     screens.slice(0, 32).forEach((s, i) => {
+      if (i && i % 4 === 0) items.push(line);
       const key = 'screen_' + ++sequence;
       panelActions[key] = ['move_to', s.id];
       items.push(button(key, t('屏幕 ', 'Screen ') + (i + 1), s === source));
@@ -573,6 +679,12 @@ function feedback(message) {
 }
 
 async function execute(act, arg) {
+  const slot = CUSTOM_COMMANDS.indexOf(act);
+  if (slot >= 0) {
+    arg = customPresets[slot];
+    if (!arg) throw new SnapError(COMMANDS.get(act) + t(' 尚未配置，请在插件设置中添加', ' is not configured. Add it in Plugin Settings.'));
+    act = 'custom';
+  }
   if (act === 'delete' || act === 'layout') {
     if (!layouts.includes(arg)) return;
     if (act === 'delete') {
@@ -596,7 +708,7 @@ async function execute(act, arg) {
 // Resolve opaque tokens now, but re-enumerate HWNDs at execution time.
 function dispatch(act, text, refreshOnly = false) {
   if (unloaded || typeof act !== 'string') return;
-  const token = panelActions[act] || layoutActions[act];
+  const token = panelActions[act] || layoutActions[act] || customActions[act];
   if (token) [act, text] = token;
   else if (!COMMANDS.has(act) && !GRIDS.has(act) &&
     !['minimize', 'move_prev', 'quick_center', 'refresh', 'follow', 'save_auto', 'save_layout'].includes(act)) return;
@@ -676,13 +788,18 @@ function unload() {
   history.clear();
   bounds.clear();
   panelActions = layoutActions = Object.create(null);
+  customActions = Object.create(null);
 }
 
+syncCustomPresets();
+registerCustomHints();
 cleanups.push(desk.on('space', onSpace), desk.on('window', onWindow),
   desk.on('act', event => dispatch(event?.act, event?.text)),
   desk.on('set', () => {
+    syncCustomPresets();
     if (!enabled('flash') && flashTimer !== null) clearFlash();
     bar();
+    menu();
     if (shown) panel();
   }),
   desk.on('show', () => {
