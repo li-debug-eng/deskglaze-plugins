@@ -12,6 +12,7 @@ const EVENT_DEBOUNCE_MS = 50;
 const VOLUME_ECHO_MS = 280;
 const SESSION_OP_TIMEOUT_MS = 6000;
 const BULK_UNMUTE_DEADLINE_MS = 12000;
+const MAX_UNRESOLVED_SET_SESSIONS = 2;
 
 const HAS_NATIVE_AUDIO =
   typeof desk.audio === 'object' &&
@@ -142,13 +143,17 @@ let lastAttemptedTopoGen = 0;
 let lastAttemptedSessGen = 0;
 let unloaded = false;
 let errorSeenInPanel = false;
+let errorKind = '';
 let activeSessionsPromise = null;
+let totalPendingNativeSetSessions = 0;
 const pendingNativeSetSessionByApp = Object.create(null);
 const timedOutNativeSetSessionApps = new Set();
 const activeWatchdogs = new Set();
+let mustReconcileMaster = false;
 let mustReconcileApps = false;
+let appReconcileGen = 0;
 let pendingDrainRefresh = false;
-let mustReconcileSwitch = false;
+let reconcileSwitchGen = 0;
 let mustReconcileSettings = false;
 let mustReconcileError = false;
 let mustReconcileErrorMsg = '';
@@ -179,18 +184,25 @@ function elapsedSince(ts) {
   return d < 0 ? Infinity : d;
 }
 
-function setError(msg) {
+function setError(msg, kind = 'read') {
   state.error = msg || '';
+  errorKind = state.error ? kind : '';
   errorSeenInPanel = !!(state.error && state.shown);
 }
 
 function clearError() {
   state.error = '';
+  errorKind = '';
   errorSeenInPanel = false;
 }
 
+// 仅追踪实际超时且底层尚未返回的会话写入，避免阻塞正常延迟内的拖动释放
 function isAppQuarantined(appId) {
-  return timedOutNativeSetSessionApps.has(appId) || (pendingNativeSetSessionByApp[String(appId)] || 0) > 0;
+  return timedOutNativeSetSessionApps.has(appId);
+}
+
+function hasActiveSwitchReconcile() {
+  return state.switchingOutput && !requiresManualConfirmation && reconcileSwitchGen > 0 && reconcileSwitchGen === switchGen;
 }
 
 function markDirtyMaster() {
@@ -279,25 +291,21 @@ function callNativeSessions() {
   const nativeP = Promise.resolve().then(() => desk.audio.sessions());
   activeSessionsPromise = nativeP;
   let timedOut = false;
-  nativeP.then(
-    () => {
-      if (activeSessionsPromise === nativeP) activeSessionsPromise = null;
-      if (timedOut && !unloaded) {
-        markDirtySessions();
-        if (
-          !requiresManualConfirmation &&
-          !state.switchingOutput &&
-          !hasPendingMutations() &&
-          (state.shown || state.appsStale || mustReconcileApps)
-        ) {
-          requestRead({ full: true, silent: true, force: mustReconcileApps, reconcileApps: mustReconcileApps });
-        }
+  const onNativeSettled = () => {
+    if (activeSessionsPromise === nativeP) activeSessionsPromise = null;
+    if (timedOut && !unloaded) {
+      markDirtySessions();
+      if (
+        !requiresManualConfirmation &&
+        !state.switchingOutput &&
+        !hasPendingMutations() &&
+        (state.shown || state.appsStale || mustReconcileApps)
+      ) {
+        requestRead({ full: true, silent: true, force: mustReconcileApps, reconcileApps: mustReconcileApps });
       }
-    },
-    () => {
-      if (activeSessionsPromise === nativeP) activeSessionsPromise = null;
     }
-  );
+  };
+  nativeP.then(onNativeSettled, onNativeSettled);
   return withTimeout(nativeP, SESSION_OP_TIMEOUT_MS, 'sessions_timeout').catch((err) => {
     if (err && err.message === 'sessions_timeout') timedOut = true;
     throw err;
@@ -308,18 +316,26 @@ function callNativeSetSession(appId, opts, deadlinePromise = null) {
   if (isAppQuarantined(appId)) {
     return Promise.reject(new Error('session_quarantined'));
   }
+  // 限制全局未结算原生会话写入上限，为 sessions() 对账预留宿主资源工作线程
+  if (totalPendingNativeSetSessions >= MAX_UNRESOLVED_SET_SESSIONS) {
+    return Promise.reject(new Error('session_worker_busy'));
+  }
   const key = String(appId);
+  totalPendingNativeSetSessions += 1;
   pendingNativeSetSessionByApp[key] = (pendingNativeSetSessionByApp[key] || 0) + 1;
   let timedOut = false;
   const nativeP = Promise.resolve().then(() => desk.audio.setSession(appId, opts));
   const onNativeSettled = () => {
+    totalPendingNativeSetSessions = Math.max(0, totalPendingNativeSetSessions - 1);
     pendingNativeSetSessionByApp[key] = Math.max(0, (pendingNativeSetSessionByApp[key] || 1) - 1);
     if (pendingNativeSetSessionByApp[key] === 0) {
       delete pendingNativeSetSessionByApp[key];
       timedOutNativeSetSessionApps.delete(appId);
     }
     if (timedOut && !unloaded) {
+      // 滞后结算必须推进 appReconcileGen，防止在途旧 sessions() 快照误清除对账义务
       mustReconcileApps = true;
+      appReconcileGen += 1;
       markDirtySessions();
       if (!requiresManualConfirmation && !state.switchingOutput && !hasPendingMutations()) {
         requestRead({ full: true, silent: true, force: true, reconcileApps: true });
@@ -362,6 +378,13 @@ function syncOutputTokens(outputs) {
   outIdByToken = nextByTok;
 }
 
+// 进入人工确认门控或锁定期间拓扑变化时轮换输出令牌，阻断门控前延迟送达的 out:<tok>
+function rotateOutputTokens() {
+  outTokenById = Object.create(null);
+  outIdByToken = Object.create(null);
+  syncOutputTokens(state.outputs);
+}
+
 function syncAppTokens(apps) {
   const nextById = Object.create(null);
   const nextByTok = Object.create(null);
@@ -387,9 +410,36 @@ function cancelAllPendingSliders() {
   }
 }
 
+function cancelPendingAppSliders() {
+  for (const k of Object.keys(pendingSliders)) {
+    if (k.startsWith('app:')) {
+      clearTimeout(pendingSliders[k].timer);
+      delete pendingSliders[k];
+    }
+  }
+}
+
 function dropAllNonOutputMutations() {
   for (let i = mutationQueue.length - 1; i >= 0; i--) {
     if (mutationQueue[i].key !== 'output') {
+      mutationQueue.splice(i, 1);
+    }
+  }
+}
+
+function dropQueuedAppMutations() {
+  for (let i = mutationQueue.length - 1; i >= 0; i--) {
+    const k = mutationQueue[i].key;
+    if (k.startsWith('app:') || k.startsWith('appmute:') || k.startsWith('unmuteall:')) {
+      mutationQueue.splice(i, 1);
+    }
+  }
+}
+
+function dropQueuedMasterMutations() {
+  for (let i = mutationQueue.length - 1; i >= 0; i--) {
+    const k = mutationQueue[i].key;
+    if (k.startsWith('master:') || k.startsWith('mastermute:')) {
       mutationQueue.splice(i, 1);
     }
   }
@@ -430,7 +480,8 @@ function enterManualConfirmGate(reason) {
   expectedEndpointId = '';
   queuedOutputTargetId = '';
   switchRetryCount = 0;
-  mustReconcileSwitch = false;
+  reconcileSwitchGen = 0;
+  mustReconcileMaster = false;
   mustReconcileApps = false;
   pendingDrainRefresh = false;
   dirtyMaster = false;
@@ -448,8 +499,9 @@ function enterManualConfirmGate(reason) {
   state.endpointId = '';
   state.masterAvailable = false;
   invalidateAppsView();
+  rotateOutputTokens();
   delete sliderLastEmit.master;
-  setError(reason);
+  setError(reason, 'gate');
 }
 
 function outputIcon(outDev) {
@@ -707,7 +759,7 @@ function buildMenu(mv, muted) {
     items.push({ text: state.error, icon: 'E7BA' });
   }
 
-  if (!requiresManualConfirmation && !dirtyTopology && state.hasEndpoint && state.masterAvailable && state.endpointId) {
+  if (!requiresManualConfirmation && !dirtyTopology && !mustReconcileMaster && state.hasEndpoint && state.masterAvailable && state.endpointId) {
     const targetMuteFlag = muted ? '0' : '1';
     items.push({
       text: muted
@@ -812,7 +864,7 @@ function appendAppsSection(els) {
     return;
   }
 
-  const totalMutedApps = Math.max(0, Number(state.mutedAppsCount) || 0);
+  const totalMutedApps = state.allMutedNonSysIds.filter((id) => !isAppQuarantined(id)).length;
 
   if (state.apps.length === 0) {
     els.push({
@@ -947,6 +999,7 @@ function drawChrome() {
     state.ready &&
     !requiresManualConfirmation &&
     !dirtyTopology &&
+    !mustReconcileMaster &&
     state.hasEndpoint &&
     !!state.endpointId &&
     state.masterAvailable &&
@@ -1073,10 +1126,12 @@ function drawPanel() {
       text: t('未检测到可用音频输出设备', 'No active audio output device found'),
       dim: true,
     });
-  } else if (!state.masterAvailable || !state.endpointId) {
+  } else if (!state.masterAvailable || !state.endpointId || mustReconcileMaster) {
     els.push({
       tag: 'text',
-      text: t('无法读取当前设备主音量，请点击刷新重试', 'Unable to read master volume; tap Refresh'),
+      text: mustReconcileMaster && state.masterAvailable
+        ? t('正在同步主音量状态…', 'Syncing master volume state…')
+        : t('无法读取当前设备主音量，请点击刷新重试', 'Unable to read master volume; tap Refresh'),
       dim: true,
     });
   } else {
@@ -1150,6 +1205,7 @@ function applyMasterSnapshot(parsed, isEndpointChanged) {
 }
 
 function mergePendingRead(req) {
+  const reqSwitchGen = req.reconcileSwitchGen || 0;
   if (!pendingRead) {
     pendingRead = {
       full: !!req.full,
@@ -1160,8 +1216,9 @@ function mergePendingRead(req) {
       confirmGen: req.confirmGen !== undefined ? req.confirmGen : manualConfirmGen,
       preserveError: !!req.preserveError,
       reconciledError: req.reconciledError || '',
+      reconcileMaster: !!req.reconcileMaster,
       reconcileApps: !!req.reconcileApps,
-      reconcileSwitch: !!req.reconcileSwitch,
+      reconcileSwitchGen: reqSwitchGen,
       reconcileSettings: !!req.reconcileSettings,
       reconcilePlain: !!req.reconcilePlain,
     };
@@ -1177,8 +1234,9 @@ function mergePendingRead(req) {
     pendingRead.confirmGen = req.confirmGen !== undefined ? req.confirmGen : manualConfirmGen;
   }
   if (req.reconciledError) pendingRead.reconciledError = req.reconciledError;
+  pendingRead.reconcileMaster = pendingRead.reconcileMaster || !!req.reconcileMaster;
   pendingRead.reconcileApps = pendingRead.reconcileApps || !!req.reconcileApps;
-  pendingRead.reconcileSwitch = pendingRead.reconcileSwitch || !!req.reconcileSwitch;
+  if (reqSwitchGen > pendingRead.reconcileSwitchGen) pendingRead.reconcileSwitchGen = reqSwitchGen;
   pendingRead.reconcileSettings = pendingRead.reconcileSettings || !!req.reconcileSettings;
   pendingRead.reconcilePlain = pendingRead.reconcilePlain || !!req.reconcilePlain;
 }
@@ -1195,8 +1253,9 @@ function requestRead(req = {}) {
     confirmGen: req.confirmGen !== undefined ? req.confirmGen : manualConfirmGen,
     preserveError: !!req.preserveError,
     reconciledError: req.reconciledError || '',
+    reconcileMaster: !!req.reconcileMaster,
     reconcileApps: !!req.reconcileApps,
-    reconcileSwitch: !!req.reconcileSwitch,
+    reconcileSwitchGen: req.reconcileSwitchGen || 0,
     reconcileSettings: !!req.reconcileSettings,
     reconcilePlain: !!req.reconcilePlain,
   };
@@ -1227,8 +1286,16 @@ function requestRead(req = {}) {
 }
 
 function restoreObligations(opts, settingsChanged) {
-  if (opts.reconcileSwitch) mustReconcileSwitch = true;
+  if (
+    opts.reconcileSwitchGen &&
+    state.switchingOutput &&
+    !requiresManualConfirmation &&
+    opts.reconcileSwitchGen === switchGen
+  ) {
+    reconcileSwitchGen = opts.reconcileSwitchGen;
+  }
   if (opts.reconcileSettings || settingsChanged) mustReconcileSettings = true;
+  if (opts.reconcileMaster) mustReconcileMaster = true;
   if (opts.reconcileApps) mustReconcileApps = true;
   if (opts.reconcilePlain) pendingDrainRefresh = true;
   if (opts.reconciledError) {
@@ -1260,10 +1327,17 @@ async function runSingleFlightRead(opts) {
   const wasAppsStale = state.appsStale;
   let becameReady = false;
   let switchJustSettled = false;
-  const wantFull = opts.full || dirtyTopology || dirtySessions || mustReconcileApps || opts.reconcileApps || mustReconcileSettings || mustReconcileSwitch || !wasReady;
+  const activeOptSwitch = !!(
+    opts.reconcileSwitchGen &&
+    state.switchingOutput &&
+    !requiresManualConfirmation &&
+    opts.reconcileSwitchGen === switchGen
+  );
+  const wantFull = opts.full || dirtyTopology || dirtySessions || mustReconcileApps || opts.reconcileApps || mustReconcileSettings || hasActiveSwitchReconcile() || activeOptSwitch || !wasReady;
   const startVolGen = volumeEventGen;
   const startTopoGen = topologyEventGen;
   let startSessGen = sessionsDirtyGen;
+  let startAppReconcileGen = appReconcileGen;
 
   lastAttemptedVolGen = Math.max(lastAttemptedVolGen, startVolGen);
   if (wantFull) {
@@ -1274,36 +1348,22 @@ async function runSingleFlightRead(opts) {
   readInFlight = true;
   if (!opts.silent) {
     state.loading = true;
-    if (!opts.reconciledError && !requiresManualConfirmation && !opts.preserveError && (opts.manualRefresh || errorSeenInPanel || !state.error)) {
+    if (!opts.reconciledError && !requiresManualConfirmation && !opts.preserveError && opts.manualRefresh) {
       clearError();
     }
     draw();
   }
 
   try {
-    // 阶段 1：仅拉取数据，绝不提前提交可写状态或解除门控
+    // 阶段 1：拉取主音频快照；在因 mutationGen/settingsVer/echo 丢弃前先检测物理端点漂移
     const rawAudio = await desk.audio.get();
     if (unloaded) return;
     if (seq !== refreshSeq || topologyEventGen !== startTopoGen) {
       restoreObligations(opts, sVer !== settingsVer);
       return;
     }
-    if (sVer !== settingsVer) {
-      restoreObligations(opts, true);
-      return;
-    }
-    if (gen !== mutationGen || sGen !== switchGen) {
-      restoreObligations(opts, false);
-      return;
-    }
-    if (!opts.force && hasPendingMutations()) {
-      restoreObligations(opts, false);
-      pendingDrainRefresh = true;
-      return;
-    }
-    if (!wantFull && elapsedSince(lastMasterSlideAt) < VOLUME_ECHO_MS) {
-      markDirtyMaster();
-      scheduleVolumeEchoCheck();
+    if (sGen !== switchGen) {
+      restoreObligations(opts, sVer !== settingsVer);
       return;
     }
 
@@ -1311,35 +1371,25 @@ async function runSingleFlightRead(opts) {
     const prevEndpointId = state.endpointId;
     const prevHasEndpoint = state.hasEndpoint;
     const epChanged = parsed.endpointId !== prevEndpointId || parsed.hasEndpoint !== prevHasEndpoint;
+    const drifted =
+      !state.switchingOutput &&
+      !requiresManualConfirmation &&
+      !!prevEndpointId &&
+      parsed.endpointId !== prevEndpointId;
 
-    // 切换设备确认检查（若未切到目标设备且还有重试次数，直接退避重试，无需额外拉取 sessions）
-    let switchSettled = false;
-    let switchExhausted = false;
-    const isManualUnlock =
-      requiresManualConfirmation &&
-      opts.manualConfirm &&
-      opts.confirmGen === manualConfirmGen;
-    const stayLockedManual = requiresManualConfirmation && !isManualUnlock;
+    const shouldDiscardForMutation = gen !== mutationGen;
+    const shouldDiscardForSettings = sVer !== settingsVer;
+    const shouldDiscardForPending = !opts.force && hasPendingMutations();
+    const shouldDiscardForEcho = !wantFull && elapsedSince(lastMasterSlideAt) < VOLUME_ECHO_MS;
 
-    if (state.switchingOutput) {
-      if (hasQueuedOutput() || sGen !== switchGen) {
-        mustReconcileSwitch = true;
+    if (drifted) {
+      // 只要 get() 已返回不同默认端点，无论本次读取是否继续提交，都必须立刻吊销旧端点控件，阻止跨端点写入
+      if (shouldDiscardForMutation || shouldDiscardForSettings || shouldDiscardForPending || !wantFull) {
+        suspendForExternalOutputChange();
+        scheduleEventSync(true);
+        if (opts.reconcileSettings || shouldDiscardForSettings) mustReconcileSettings = true;
         return;
       }
-      if (expectedEndpointId && (!parsed.hasEndpoint || parsed.endpointId !== expectedEndpointId)) {
-        if (switchRetryCount < SWITCH_BACKOFF_MS.length) {
-          switchRetryCount += 1;
-          mustReconcileSwitch = true;
-          return;
-        }
-        switchExhausted = true;
-      } else {
-        switchSettled = true;
-      }
-    }
-
-    // 发现当前端点已发生漂移（尚未收到或刚错过 outputs 事件）时，先立即作废旧端点控件再拉取 sessions
-    if (!state.switchingOutput && !stayLockedManual && !switchExhausted && prevEndpointId && parsed.endpointId !== prevEndpointId) {
       endpointGen += 1;
       masterIntentGen += 1;
       cancelAllPendingSliders();
@@ -1352,16 +1402,62 @@ async function runSingleFlightRead(opts) {
       draw();
     }
 
+    if (shouldDiscardForSettings) {
+      restoreObligations(opts, true);
+      return;
+    }
+    if (shouldDiscardForMutation) {
+      restoreObligations(opts, false);
+      return;
+    }
+    if (shouldDiscardForPending) {
+      restoreObligations(opts, false);
+      pendingDrainRefresh = true;
+      return;
+    }
+    if (shouldDiscardForEcho) {
+      markDirtyMaster();
+      scheduleVolumeEchoCheck();
+      return;
+    }
+
+    // 切换设备确认检查（若未切到目标设备且还有重试次数，直接退避重试，无需额外拉取 sessions）
+    let switchSettled = false;
+    let switchExhausted = false;
+    const isManualUnlock =
+      requiresManualConfirmation &&
+      opts.manualConfirm &&
+      opts.confirmGen === manualConfirmGen;
+    const stayLockedManual = requiresManualConfirmation && !isManualUnlock;
+
+    if (state.switchingOutput) {
+      if (hasQueuedOutput() || sGen !== switchGen) {
+        if (sGen === switchGen && !requiresManualConfirmation) reconcileSwitchGen = sGen;
+        return;
+      }
+      if (expectedEndpointId && (!parsed.hasEndpoint || parsed.endpointId !== expectedEndpointId)) {
+        if (switchRetryCount < SWITCH_BACKOFF_MS.length) {
+          switchRetryCount += 1;
+          reconcileSwitchGen = sGen;
+          return;
+        }
+        switchExhausted = true;
+      } else {
+        switchSettled = true;
+      }
+    }
+
     let parsedSessions = null;
     let sessionsError = false;
     const needSessions =
       !switchExhausted &&
       !stayLockedManual &&
       parsed.hasEndpoint &&
-      (wantFull && (state.shown || !opts.silent || mustReconcileApps || opts.reconcileApps || dirtySessions || opts.reconciledError || opts.reconcileSwitch || opts.reconcileSettings || opts.reconcilePlain || isManualUnlock || epChanged || !wasReady));
+      (wantFull && (state.shown || !opts.silent || mustReconcileApps || opts.reconcileApps || dirtySessions || opts.reconciledError || activeOptSwitch || opts.reconcileSettings || opts.reconcilePlain || isManualUnlock || epChanged || !wasReady));
 
     if (needSessions) {
       startSessGen = sessionsDirtyGen;
+      startAppReconcileGen = appReconcileGen;
       lastAttemptedSessGen = Math.max(lastAttemptedSessGen, startSessGen);
       try {
         const rawSessions = await callNativeSessions();
@@ -1376,7 +1472,9 @@ async function runSingleFlightRead(opts) {
     if (unloaded) return;
     if (seq !== refreshSeq || topologyEventGen !== startTopoGen) {
       restoreObligations(opts, sVer !== settingsVer);
-      if (state.switchingOutput) mustReconcileSwitch = true;
+      if (state.switchingOutput && !requiresManualConfirmation && sGen === switchGen) {
+        reconcileSwitchGen = sGen;
+      }
       return;
     }
     if (sVer !== settingsVer) {
@@ -1403,7 +1501,7 @@ async function runSingleFlightRead(opts) {
       state.outputsTotal = parsed.outputsTotal;
       state.outputsSig = parsed.outputsSig;
       syncOutputTokens(state.outputs);
-      // 切换未生效时进入人工确认门控并清空排队目标，防止与宿主后台线程交错覆盖
+      // 切换未生效时进入人工确认门控、轮换输出令牌并清空排队目标，防止与宿主后台线程交错覆盖
       enterManualConfirmGate(
         t('输出设备切换未生效，请点击刷新确认当前设备', 'Output switch did not take effect; tap Refresh to confirm')
       );
@@ -1424,13 +1522,14 @@ async function runSingleFlightRead(opts) {
       state.outputsTotal = parsed.outputsTotal;
       state.outputsSig = parsed.outputsSig;
       syncOutputTokens(state.outputs);
+      reconcileSwitchGen = 0;
       if (opts.reconcileSettings) mustReconcileSettings = false;
       if (opts.reconcilePlain) pendingDrainRefresh = false;
       if (opts.reconciledError) {
         mustReconcileError = false;
         mustReconcileErrorMsg = '';
       }
-      setError(manualConfirmReason);
+      setError(manualConfirmReason, 'gate');
       return;
     }
 
@@ -1439,7 +1538,10 @@ async function runSingleFlightRead(opts) {
       state.switchingOutput = false;
       expectedEndpointId = '';
       switchRetryCount = 0;
-      mustReconcileSwitch = false;
+      reconcileSwitchGen = 0;
+      if (pendingRead && pendingRead.reconcileSwitchGen === sGen) {
+        pendingRead.reconcileSwitchGen = 0;
+      }
       requiresManualConfirmation = false;
       manualConfirmReason = '';
       if (postSwitchTimer) {
@@ -1449,27 +1551,38 @@ async function runSingleFlightRead(opts) {
     } else if (isManualUnlock) {
       requiresManualConfirmation = false;
       manualConfirmReason = '';
+      reconcileSwitchGen = 0;
     }
 
     applyMasterSnapshot(parsed, epChanged);
+    mustReconcileMaster = false;
 
     const hadAppReconcile = !!(mustReconcileApps || opts.reconcileApps);
+    const appReconcileAdvancedDuringRead = appReconcileGen !== startAppReconcileGen;
 
     if (!parsed.hasEndpoint) {
       state.appsStale = false;
       invalidateAppsView();
       if (sessionsDirtyGen === startSessGen) dirtySessions = false;
-      mustReconcileApps = false;
+      if (!appReconcileAdvancedDuringRead) mustReconcileApps = false;
     } else if (parsedSessions) {
-      state.appsStale = false;
-      state.apps = parsedSessions.apps;
-      state.appsTotal = parsedSessions.appsTotal;
-      state.activeAppsCount = parsedSessions.activeAppsCount;
-      state.allMutedNonSysIds = parsedSessions.allMutedNonSysIds;
-      state.mutedAppsCount = parsedSessions.allMutedNonSysIds.length;
-      syncAppTokens(state.apps);
-      if (sessionsDirtyGen === startSessGen) dirtySessions = false;
-      mustReconcileApps = false;
+      if (appReconcileAdvancedDuringRead) {
+        // sessions() 在途期间有滞后原生写入完成或新应用失败：严禁提交旧快照解锁控件
+        state.appsStale = true;
+        invalidateAppsView();
+        dirtySessions = true;
+        mustReconcileApps = true;
+      } else {
+        state.appsStale = false;
+        state.apps = parsedSessions.apps;
+        state.appsTotal = parsedSessions.appsTotal;
+        state.activeAppsCount = parsedSessions.activeAppsCount;
+        state.allMutedNonSysIds = parsedSessions.allMutedNonSysIds;
+        state.mutedAppsCount = parsedSessions.allMutedNonSysIds.length;
+        syncAppTokens(state.apps);
+        if (sessionsDirtyGen === startSessGen) dirtySessions = false;
+        mustReconcileApps = false;
+      }
     } else if (sessionsError) {
       // sessions 读取失败时绝不保留过期乐观应用状态，且不自增 sessionsDirtyGen 避免立即死循环重试
       state.appsStale = true;
@@ -1487,7 +1600,7 @@ async function runSingleFlightRead(opts) {
 
     if (volumeEventGen === startVolGen) dirtyMaster = false;
     if (topologyEventGen === startTopoGen) dirtyTopology = false;
-    if (opts.reconcileSwitch) mustReconcileSwitch = false;
+    if (opts.reconcileSwitchGen && opts.reconcileSwitchGen === reconcileSwitchGen) reconcileSwitchGen = 0;
     if (opts.reconcileSettings) mustReconcileSettings = false;
     if (opts.reconcilePlain) pendingDrainRefresh = false;
 
@@ -1495,17 +1608,21 @@ async function runSingleFlightRead(opts) {
       mustReconcileError = false;
       mustReconcileErrorMsg = '';
       if (hadAppReconcile && sessionsError) {
-        setError(t('应用操作失败且无法同步会话状态，请点击刷新', 'App update failed and session sync failed; tap Refresh'));
+        setError(t('应用操作失败且无法同步会话状态，请点击刷新', 'App update failed and session sync failed; tap Refresh'), 'mutation');
       } else if (hadAppReconcile && !parsed.hasEndpoint) {
-        setError(t('应用操作失败，当前无可用音频输出设备', 'App update failed; no active audio output device'));
+        setError(t('应用操作失败，当前无可用音频输出设备', 'App update failed; no active audio output device'), 'mutation');
       } else {
-        setError(opts.reconciledError);
+        setError(opts.reconciledError, 'mutation');
       }
     } else if (sessionsError && (!opts.silent || state.shown || hadAppReconcile)) {
-      setError(t('读取应用会话失败，请点击刷新重试', 'Failed to read app sessions; tap Refresh'));
+      if (errorKind !== 'mutation' || errorSeenInPanel) {
+        setError(t('读取应用会话失败，请点击刷新重试', 'Failed to read app sessions; tap Refresh'), 'sessions');
+      }
     } else if (!mustReconcileError) {
-      const recoveredStale = wasAppsStale && !!parsedSessions;
-      if (opts.manualRefresh || recoveredStale || (!opts.preserveError && (errorSeenInPanel || !state.error))) {
+      const recoveredSessionErr = wasAppsStale && !!parsedSessions && !appReconcileAdvancedDuringRead && errorKind === 'sessions';
+      if (opts.manualRefresh || switchSettled || isManualUnlock || recoveredSessionErr) {
+        clearError();
+      } else if (!opts.preserveError && errorKind === 'read' && (errorSeenInPanel || !state.error)) {
         clearError();
       }
     }
@@ -1519,43 +1636,53 @@ async function runSingleFlightRead(opts) {
       }
       if (!state.ready) state.initFailed = true;
       const hadAppReconcile = !!(mustReconcileApps || opts.reconcileApps);
+      const hadMasterReconcile = !!(mustReconcileMaster || opts.reconcileMaster);
       if (hadAppReconcile) {
         state.appsStale = true;
         invalidateAppsView();
         dirtySessions = true;
         mustReconcileApps = true;
       }
+      if (hadMasterReconcile) {
+        // 主音量写失败且对账读取亦失败：禁用乐观主音量控件，避免暴露未确认的静音/音量状态
+        state.masterAvailable = false;
+        masterIntentGen += 1;
+        cancelPendingSlider('master');
+        dropQueuedMasterMutations();
+        mustReconcileMaster = true;
+      }
+      // 合并消费本次读取携带的全部非切换义务，防止设置+失败组合触发连续两次失败读取
+      if (opts.reconciledError) {
+        mustReconcileError = false;
+        mustReconcileErrorMsg = '';
+      }
+      if (opts.reconcileSettings) mustReconcileSettings = false;
+      if (opts.reconcilePlain) pendingDrainRefresh = false;
+
       if (state.switchingOutput && !hasQueuedOutput()) {
         // 切换确认失败进入人工确认门控并清空排队目标，不自动触发下一目标
         enterManualConfirmGate(
           t('输出设备已切换但同步新状态失败，请点击刷新确认', 'Output switched but state sync failed; tap Refresh to confirm')
         );
-        mustReconcileError = false;
-        mustReconcileErrorMsg = '';
-        mustReconcileSettings = false;
-        pendingDrainRefresh = false;
       } else if (opts.reconciledError) {
-        mustReconcileError = false;
-        mustReconcileErrorMsg = '';
-        pendingDrainRefresh = false;
         if (hadAppReconcile) {
-          setError(t('应用操作失败且无法同步会话状态，请点击刷新', 'App update failed and session sync failed; tap Refresh'));
+          setError(t('应用操作失败且无法同步会话状态，请点击刷新', 'App update failed and session sync failed; tap Refresh'), 'mutation');
+        } else if (hadMasterReconcile) {
+          setError(t('主音量操作失败且无法同步状态，请点击刷新', 'Master update failed and state sync failed; tap Refresh'), 'mutation');
         } else {
-          setError(t('操作失败且无法同步状态，请点击刷新', 'Update failed and state sync failed; tap Refresh'));
+          setError(t('操作失败且无法同步状态，请点击刷新', 'Update failed and state sync failed; tap Refresh'), 'mutation');
         }
-      } else if (opts.reconcileSwitch) {
-        mustReconcileSwitch = false;
-        pendingDrainRefresh = false;
-        setError(t('输出设备已切换但同步新状态失败，请点击刷新', 'Output switched but state sync failed; tap Refresh'));
+      } else if (activeOptSwitch) {
+        reconcileSwitchGen = 0;
+        setError(t('输出设备已切换但同步新状态失败，请点击刷新', 'Output switched but state sync failed; tap Refresh'), 'read');
       } else if (opts.reconcileSettings) {
-        mustReconcileSettings = false;
-        pendingDrainRefresh = false;
-        setError(t('设置已变更但同步状态失败，请点击刷新', 'Settings updated but state sync failed; tap Refresh'));
+        setError(t('设置已变更但同步状态失败，请点击刷新', 'Settings updated but state sync failed; tap Refresh'), 'read');
       } else if (opts.reconcilePlain) {
-        pendingDrainRefresh = false;
-        setError(t('同步最新音频状态失败，请点击刷新重试', 'Failed to sync latest audio state; tap Refresh'));
-      } else if (!opts.silent || !state.ready || hadAppReconcile) {
-        setError(t('读取音频状态失败，请点击刷新重试', 'Failed to read audio state; tap Refresh'));
+        setError(t('同步最新音频状态失败，请点击刷新重试', 'Failed to sync latest audio state; tap Refresh'), 'read');
+      } else if (!opts.silent || !state.ready || hadAppReconcile || hadMasterReconcile) {
+        if (errorKind !== 'mutation' || errorSeenInPanel) {
+          setError(t('读取音频状态失败，请点击刷新重试', 'Failed to read audio state; tap Refresh'), 'read');
+        }
       }
     }
   } finally {
@@ -1568,7 +1695,7 @@ async function runSingleFlightRead(opts) {
     if (switchJustSettled && startNextQueuedSwitchIfAny()) {
       // queued switch started
     } else if (!hasPendingMutations()) {
-      if (mustReconcileSwitch || mustReconcileSettings || mustReconcileError || pendingDrainRefresh) {
+      if (hasActiveSwitchReconcile() || mustReconcileSettings || mustReconcileError || pendingDrainRefresh) {
         schedulePostDrainReconcile();
       } else if (pendingRead) {
         const nextReq = pendingRead;
@@ -1593,7 +1720,8 @@ async function runSingleFlightRead(opts) {
 
 function schedulePostDrainReconcile() {
   if (hasPendingMutations() || unloaded) return;
-  const hasReconcile = mustReconcileError || mustReconcileSwitch || mustReconcileSettings || pendingDrainRefresh;
+  const activeSwitch = hasActiveSwitchReconcile();
+  const hasReconcile = mustReconcileError || activeSwitch || mustReconcileSettings || pendingDrainRefresh;
   const hasFreshDirty =
     !requiresManualConfirmation &&
     !state.switchingOutput &&
@@ -1613,33 +1741,35 @@ function schedulePostDrainReconcile() {
     postSwitchTimer = 0;
     if (hasPendingMutations() || unloaded) return;
     const errMsg = mustReconcileError ? mustReconcileErrorMsg : '';
-    const isSwitch = mustReconcileSwitch;
+    const swGen = hasActiveSwitchReconcile() ? reconcileSwitchGen : 0;
     const isSettings = mustReconcileSettings;
     const isPlain = pendingDrainRefresh;
+    const isMaster = mustReconcileMaster;
     const isApps = mustReconcileApps;
     const p = pendingRead;
     pendingRead = null;
-    const needFull = !!(errMsg || isSwitch || isSettings || isPlain || isApps || dirtyTopology || (state.shown && dirtySessions) || (p && p.full));
+    const needFull = !!(errMsg || swGen || isSettings || isPlain || isApps || dirtyTopology || (state.shown && dirtySessions) || (p && p.full));
     const isManualConfirm = !!(p && p.manualConfirm);
     const isManualRefresh = !!(p && p.manualRefresh);
     const confirmGen = p ? p.confirmGen : manualConfirmGen;
-    if (!needFull && !dirtyMaster) return;
+    if (!needFull && !dirtyMaster && !isMaster) return;
     requestRead({
       full: needFull,
       silent: p ? p.silent : true,
-      force: !!(errMsg || isSwitch || isSettings || isPlain || isApps || isManualConfirm),
+      force: !!(errMsg || swGen || isSettings || isPlain || isMaster || isApps || isManualConfirm),
       manualRefresh: isManualRefresh,
       manualConfirm: isManualConfirm,
       confirmGen,
       reconciledError: errMsg || '',
+      reconcileMaster: isMaster,
       reconcileApps: isApps,
-      reconcileSwitch: isSwitch,
+      reconcileSwitchGen: swGen,
       reconcileSettings: isSettings,
       reconcilePlain: isPlain,
     });
   };
 
-  if (mustReconcileSwitch) {
+  if (activeSwitch) {
     const idx = Math.min(switchRetryCount, SWITCH_BACKOFF_MS.length - 1);
     postSwitchTimer = setTimeout(runSync, SWITCH_BACKOFF_MS[idx]);
   } else {
@@ -1653,10 +1783,20 @@ function handleMutationFailure(syncedZh, syncedEn, isAppOp = false, myEpGen = en
   mustReconcileError = true;
   mustReconcileErrorMsg = t(syncedZh, syncedEn);
   if (isAppOp) {
+    // 任意应用写入失败/超时：立即取消其余待发应用滑块并丢弃排队应用写入，推进对账代次并失效应用视图
+    cancelPendingAppSliders();
+    dropQueuedAppMutations();
+    state.appsStale = true;
+    invalidateAppsView();
     mustReconcileApps = true;
+    appReconcileGen += 1;
     markDirtySessions();
+  } else {
+    cancelPendingSlider('master');
+    dropQueuedMasterMutations();
+    mustReconcileMaster = true;
   }
-  setError(t('操作失败，正在同步当前状态…', 'Update failed; syncing state…'));
+  setError(t('操作失败，正在同步当前状态…', 'Update failed; syncing state…'), 'mutation');
   draw();
 }
 
@@ -1670,12 +1810,16 @@ async function drainMutationQueue() {
         if (state.switchingOutput || requiresManualConfirmation || dirtyTopology || item.epGen !== endpointGen) {
           continue;
         }
+        const isAppItem = item.key.startsWith('app:') || item.key.startsWith('appmute:') || item.key.startsWith('unmuteall:');
+        const isMasterItem = item.key.startsWith('master:') || item.key.startsWith('mastermute:');
+        if (isAppItem && (state.appsStale || mustReconcileApps)) continue;
+        if (isMasterItem && mustReconcileMaster) continue;
       }
       try {
         const res = await item.run();
         if (unloaded) return;
         if (item.onSuccess) item.onSuccess(res);
-        if (state.error && !mustReconcileError && !requiresManualConfirmation) {
+        if (state.error && !mustReconcileError && !requiresManualConfirmation && errorKind !== 'gate') {
           clearError();
           draw();
         }
@@ -1817,7 +1961,7 @@ function reconcileReturnedMaster(rawAudio, ep, myEpGen, myMasterIntent, expected
 }
 
 function applyMasterMute(targetMute) {
-  if (requiresManualConfirmation || dirtyTopology || !state.masterAvailable || !state.endpointId) return;
+  if (requiresManualConfirmation || dirtyTopology || mustReconcileMaster || !state.masterAvailable || !state.endpointId) return;
   ++mutationGen;
   const myMasterIntent = ++masterIntentGen;
   const now = nowMs();
@@ -1863,6 +2007,9 @@ function beginOutputSwitch(targetId) {
   const mySwitchGen = switchGen;
   expectedEndpointId = targetId;
   switchRetryCount = 0;
+  reconcileSwitchGen = 0;
+  mustReconcileMaster = false;
+  mustReconcileApps = false;
   requiresManualConfirmation = false;
   manualConfirmReason = '';
   pendingRead = null;
@@ -1894,7 +2041,7 @@ function beginOutputSwitch(targetId) {
       });
       const activeOut = state.outputs.find((o) => o.id === targetId);
       if (activeOut) state.activeOutputName = activeOut.name || '';
-      mustReconcileSwitch = true;
+      reconcileSwitchGen = mySwitchGen;
       draw();
     },
     onError: () => {
@@ -1927,7 +2074,7 @@ function scheduleEventSync(isOutputsEvent) {
           clearTimeout(postSwitchTimer);
           postSwitchTimer = 0;
         }
-        requestRead({ full: true, silent: true, force: true, reconcileSwitch: true });
+        requestRead({ full: true, silent: true, force: true, reconcileSwitchGen: switchGen });
       }
       return;
     }
@@ -2101,7 +2248,7 @@ register('act', ({ act, text }) => {
       draw();
       return;
     }
-    if (!state.masterAvailable) return;
+    if (!state.masterAvailable || mustReconcileMaster) return;
     const v = Math.max(1, Math.min(100, Math.round(Number(parts[2]) || 0)));
     ++mutationGen;
     const myMasterIntent = ++masterIntentGen;
@@ -2145,7 +2292,7 @@ register('act', ({ act, text }) => {
       draw();
       return;
     }
-    if (!state.masterAvailable) return;
+    if (!state.masterAvailable || mustReconcileMaster) return;
     ++mutationGen;
     const myMasterIntent = ++masterIntentGen;
     const now = nowMs();
@@ -2202,20 +2349,27 @@ register('act', ({ act, text }) => {
     }
     const ep = state.endpointId;
     const myEpGen = endpointGen;
-    const targetSet = new Set(state.allMutedNonSysIds);
+    const targetSet = new Set();
+    for (let i = 0; i < state.allMutedNonSysIds.length; i++) {
+      const id = state.allMutedNonSysIds[i];
+      if (!isAppQuarantined(id)) targetSet.add(id);
+    }
     for (let i = 0; i < state.apps.length; i++) {
       const a = state.apps[i];
-      if (!a.sys && a.mute) targetSet.add(a.id);
+      if (!a.sys && a.mute && !isAppQuarantined(a.id)) targetSet.add(a.id);
     }
 
-    // 合并队列中尚未执行的单应用取消静音与先前批量取消静音目标，防止被丢弃
+    // 合并队列中尚未执行的单应用取消静音与先前批量取消静音目标（排除隔离中应用）
     for (let i = 0; i < mutationQueue.length; i++) {
       const m = mutationQueue[i];
       if (!m.meta) continue;
       if (m.meta.kind === 'appmute' && m.meta.ep === ep && !m.meta.isSys && m.meta.targetMute === false) {
-        targetSet.add(m.meta.appId);
+        if (!isAppQuarantined(m.meta.appId)) targetSet.add(m.meta.appId);
       } else if (m.meta.kind === 'unmuteall' && m.meta.ep === ep && Array.isArray(m.meta.targetIds)) {
-        for (let j = 0; j < m.meta.targetIds.length; j++) targetSet.add(m.meta.targetIds[j]);
+        for (let j = 0; j < m.meta.targetIds.length; j++) {
+          const id = m.meta.targetIds[j];
+          if (!isAppQuarantined(id)) targetSet.add(id);
+        }
       }
     }
 
@@ -2226,29 +2380,29 @@ register('act', ({ act, text }) => {
     lastSlideAt = nowMs();
     for (let i = 0; i < state.apps.length; i++) {
       const a = state.apps[i];
-      if (a.sys) continue;
+      if (a.sys || isAppQuarantined(a.id)) continue;
       const sk = `app:${a.id}`;
       if (pendingSliders[sk] && pendingSliders[sk].isMuteOnly) {
         cancelPendingSlider(sk);
       } else {
         flushPendingSlider(sk);
       }
-      if (a.mute) {
+      if (a.mute && targetSet.has(a.id)) {
         a.mute = false;
         a.vol = a.confirmedVol;
       }
     }
 
-    // 移除已被本次并集接管的非系统应用静音/取消静音队列项
+    // 移除已被本次并集接管的非隔离应用静音/取消静音队列项
     for (let i = mutationQueue.length - 1; i >= 0; i--) {
       const m = mutationQueue[i];
-      if (m.meta && m.meta.kind === 'appmute' && m.meta.ep === ep && !m.meta.isSys) {
+      if (m.meta && m.meta.kind === 'appmute' && m.meta.ep === ep && !m.meta.isSys && !isAppQuarantined(m.meta.appId)) {
         mutationQueue.splice(i, 1);
       }
     }
 
-    state.allMutedNonSysIds = [];
-    state.mutedAppsCount = 0;
+    state.allMutedNonSysIds = state.allMutedNonSysIds.filter((id) => !targetSet.has(id));
+    state.mutedAppsCount = state.allMutedNonSysIds.length;
     clearError();
     draw();
 
@@ -2285,6 +2439,10 @@ register('act', ({ act, text }) => {
             if (bulkExpired) {
               failed += targetIds.length - i;
               break;
+            }
+            if (isAppQuarantined(targetIds[i])) {
+              failed++;
+              continue;
             }
             try {
               const ok = await callNativeSetSession(targetIds[i], { mute: false }, bulkDeadlinePromise);
@@ -2448,11 +2606,12 @@ register('outputs', () => {
     // 外部设备变更立即中止并作废旧端点上的排队写操作，待新端点确认后恢复控件
     suspendForExternalOutputChange();
   } else {
-    // 即使在切换或人工确认门控期间，拓扑变化也必须作废在途读取与旧门控代次，防止旧快照解锁门控
+    // 即使在切换或人工确认门控期间，拓扑变化也必须作废在途读取与旧门控/输出令牌，防止旧快照或旧点击绕过门控
     refreshSeq += 1;
     markDirtyTopology();
     if (requiresManualConfirmation) {
       manualConfirmGen += 1;
+      rotateOutputTokens();
       draw();
     }
   }
