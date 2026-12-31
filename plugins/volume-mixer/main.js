@@ -1,5 +1,5 @@
 // DeskGlaze 分应用音量合成器 + 音频输出快切插件（API 11 原生音频版，纯本地不联网）
-const EN = desk.lang === 'en';
+const ZH = /^zh\b/i.test(String(desk.lang || 'zh'));
 const MAX_APPS = 60;
 const MAX_OUTPUTS = 24;
 const MAX_MENU_OUTPUTS = 12;
@@ -10,6 +10,8 @@ const SWITCH_BACKOFF_MS = [120, 220, 400, 700, 1100];
 const PANEL_POLL_MS = 2000;
 const EVENT_DEBOUNCE_MS = 50;
 const VOLUME_ECHO_MS = 280;
+const SESSION_OP_TIMEOUT_MS = 6000;
+const BULK_UNMUTE_DEADLINE_MS = 12000;
 
 const HAS_NATIVE_AUDIO =
   typeof desk.audio === 'object' &&
@@ -20,10 +22,23 @@ const HAS_NATIVE_AUDIO =
   typeof desk.audio.sessions === 'function' &&
   typeof desk.audio.setSession === 'function';
 
+// 覆盖 DeskGlaze 官方全部 8 种语言的系统声音显示名（不区分大小写）
+const SYSTEM_SOUNDS_NAMES = new Set([
+  '系统声音',
+  'system sounds',
+  '系統聲音',
+  'システムサウンド',
+  '시스템 소리',
+  'sons système',
+  'systemsounds',
+  'sonidos del sistema',
+]);
+
 const APP_LABELS = Object.assign(Object.create(null), {
   cloudmusic: ['网易云音乐', 'NetEase Cloud Music'],
   'netease cloud music': ['网易云音乐', 'NetEase Cloud Music'],
   qqmusic: ['QQ 音乐', 'QQ Music'],
+  'qq music': ['QQ 音乐', 'QQ Music'],
   kugou: ['酷狗音乐', 'KuGou Music'],
   kwmusic: ['酷我音乐', 'KuWo Music'],
   wechat: ['微信', 'WeChat'],
@@ -33,31 +48,41 @@ const APP_LABELS = Object.assign(Object.create(null), {
   lark: ['飞书', 'Lark'],
   dingtalk: ['钉钉', 'DingTalk'],
   wemeetapp: ['腾讯会议', 'Tencent Meeting'],
+  'tencent meeting': ['腾讯会议', 'Tencent Meeting'],
   teams: ['Microsoft Teams', 'Microsoft Teams'],
   'ms-teams': ['Microsoft Teams', 'Microsoft Teams'],
+  'microsoft teams': ['Microsoft Teams', 'Microsoft Teams'],
   zoom: ['Zoom', 'Zoom'],
   chrome: ['Chrome', 'Chrome'],
   'google chrome': ['Chrome', 'Chrome'],
   msedge: ['Edge', 'Edge'],
   'microsoft edge': ['Edge', 'Edge'],
   firefox: ['Firefox', 'Firefox'],
+  'mozilla firefox': ['Firefox', 'Firefox'],
   arc: ['Arc', 'Arc'],
   brave: ['Brave', 'Brave'],
+  'brave browser': ['Brave', 'Brave'],
   bilibili: ['哔哩哔哩', 'Bilibili'],
   douyin: ['抖音', 'Douyin'],
   potplayermini64: ['PotPlayer', 'PotPlayer'],
   potplayermini: ['PotPlayer', 'PotPlayer'],
+  potplayer: ['PotPlayer', 'PotPlayer'],
   mpv: ['mpv', 'mpv'],
   vlc: ['VLC', 'VLC'],
+  'vlc media player': ['VLC', 'VLC'],
   musicbee: ['MusicBee', 'MusicBee'],
   foobar2000: ['foobar2000', 'foobar2000'],
   wallpaper64: ['Wallpaper Engine', 'Wallpaper Engine'],
   wallpaper32: ['Wallpaper Engine', 'Wallpaper Engine'],
+  'wallpaper engine': ['Wallpaper Engine', 'Wallpaper Engine'],
   spotify: ['Spotify', 'Spotify'],
   discord: ['Discord', 'Discord'],
   telegram: ['Telegram', 'Telegram'],
+  'telegram desktop': ['Telegram', 'Telegram'],
   steam: ['Steam', 'Steam'],
+  'steam client webhelper': ['Steam', 'Steam'],
   obs64: ['OBS Studio', 'OBS Studio'],
+  'obs studio': ['OBS Studio', 'OBS Studio'],
 });
 
 const state = {
@@ -67,6 +92,7 @@ const state = {
   hasEndpoint: false,
   masterAvailable: false,
   switchingOutput: false,
+  appsStale: false,
   endpointId: '',
   activeOutputName: '',
   outputsSig: '',
@@ -88,18 +114,16 @@ let panelTimer = 0;
 let postSwitchTimer = 0;
 let eventSyncTimer = 0;
 let volumeEchoTimer = 0;
-let pendingEventFull = false;
 let refreshSeq = 0;
 let settingsVer = 0;
-let fullRefreshInFlight = false;
-let masterRefreshInFlight = false;
-let pendingManualRefresh = false;
-let pendingManualConfirm = false;
-let pendingManualConfirmGen = 0;
+let readInFlight = false;
+let pendingRead = null;
 let mutationGen = 0;
 let endpointGen = 0;
+let masterIntentGen = 0;
 let switchGen = 0;
 let expectedEndpointId = '';
+let queuedOutputTargetId = '';
 let switchRetryCount = 0;
 let requiresManualConfirmation = false;
 let manualConfirmGen = 0;
@@ -107,6 +131,14 @@ let manualConfirmReason = '';
 let lastMasterSlideAt = 0;
 let lastSlideAt = 0;
 let queueRunning = false;
+let dirtyMaster = false;
+let dirtyTopology = false;
+let dirtySessions = false;
+let volumeEventGen = 0;
+let topologyEventGen = 0;
+let sessionsDirtyGen = 0;
+let unloaded = false;
+let mustReconcileApps = false;
 let pendingDrainRefresh = false;
 let mustReconcileSwitch = false;
 let mustReconcileSettings = false;
@@ -124,14 +156,47 @@ const mutationQueue = [];
 const cleanups = [];
 
 function t(zh, en) {
-  return EN ? en : zh;
+  return ZH ? zh : en;
+}
+
+const HAS_PERF_NOW = typeof performance === 'object' && performance !== null && typeof performance.now === 'function';
+
+function nowMs() {
+  return HAS_PERF_NOW ? performance.now() : Date.now();
+}
+
+function elapsedSince(ts) {
+  if (!ts) return Infinity;
+  const d = nowMs() - ts;
+  return d < 0 ? Infinity : d;
+}
+
+function markDirtyMaster() {
+  dirtyMaster = true;
+  volumeEventGen += 1;
+}
+
+function markDirtySessions() {
+  dirtySessions = true;
+  sessionsDirtyGen += 1;
+}
+
+function markDirtyTopology() {
+  dirtyTopology = true;
+  topologyEventGen += 1;
+  markDirtySessions();
+}
+
+function truncCodePoints(str, maxLen) {
+  const chars = Array.from(String(str || ''));
+  return chars.length > maxLen ? chars.slice(0, maxLen).join('') : chars.join('');
 }
 
 function sanitizeLabel(s, maxLen = 80) {
   const cleaned = String(s || '')
     .replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, '')
     .trim();
-  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+  return truncCodePoints(cleaned, maxLen);
 }
 
 function clampPct(v) {
@@ -149,7 +214,32 @@ function scalarFromPct(pct) {
 }
 
 function isSystemSoundsName(name) {
-  return name === '系统声音' || name === 'System Sounds';
+  return SYSTEM_SOUNDS_NAMES.has(String(name || '').trim().toLowerCase());
+}
+
+function withTimeout(promise, ms, errCode) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(errCode));
+    }, ms);
+    Promise.resolve(promise).then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 function resetAppTokens() {
@@ -206,18 +296,48 @@ function dropAllNonOutputMutations() {
   }
 }
 
+function invalidateAppsView() {
+  state.apps = [];
+  state.appsTotal = 0;
+  state.activeAppsCount = 0;
+  state.mutedAppsCount = 0;
+  state.allMutedNonSysIds = [];
+  resetAppTokens();
+}
+
+// 收到外部 outputs 变更或检测到返回端点变化时立即作废旧端点写权限与排队写操作
+function suspendForExternalOutputChange() {
+  endpointGen += 1;
+  masterIntentGen += 1;
+  refreshSeq += 1;
+  cancelAllPendingSliders();
+  dropAllNonOutputMutations();
+  delete sliderLastEmit.master;
+  state.endpointId = '';
+  state.masterAvailable = false;
+  state.appsStale = true;
+  invalidateAppsView();
+  markDirtyTopology();
+  draw();
+}
+
 function enterManualConfirmGate(reason) {
   requiresManualConfirmation = true;
   manualConfirmGen += 1;
   manualConfirmReason = reason;
   state.switchingOutput = false;
   state.loading = false;
+  state.appsStale = false;
   expectedEndpointId = '';
+  queuedOutputTargetId = '';
   switchRetryCount = 0;
   mustReconcileSwitch = false;
-  pendingManualConfirm = false;
-  pendingManualRefresh = false;
+  mustReconcileApps = false;
   pendingDrainRefresh = false;
+  dirtyMaster = false;
+  dirtyTopology = false;
+  dirtySessions = false;
+  pendingRead = null;
   if (postSwitchTimer) {
     clearTimeout(postSwitchTimer);
     postSwitchTimer = 0;
@@ -225,14 +345,10 @@ function enterManualConfirmGate(reason) {
   cancelAllPendingSliders();
   dropAllNonOutputMutations();
   endpointGen += 1;
+  masterIntentGen += 1;
   state.endpointId = '';
   state.masterAvailable = false;
-  state.apps = [];
-  state.appsTotal = 0;
-  state.activeAppsCount = 0;
-  state.mutedAppsCount = 0;
-  state.allMutedNonSysIds = [];
-  resetAppTokens();
+  invalidateAppsView();
   delete sliderLastEmit.master;
   state.error = reason;
 }
@@ -251,7 +367,13 @@ function outputIcon(outDev) {
   ) {
     return 'E7F6';
   }
-  if (n.includes('hdmi') || n.includes('displayport') || n.includes('monitor') || n.includes('显示器') || n.includes('nvidia high definition')) {
+  if (
+    n.includes('hdmi') ||
+    n.includes('displayport') ||
+    n.includes('monitor') ||
+    n.includes('显示器') ||
+    n.includes('nvidia high definition')
+  ) {
     return 'E7F4';
   }
   return 'E7F5';
@@ -267,10 +389,10 @@ function volIcon(vol, mute) {
 function barIcon(mv, muted) {
   if ((!state.hasEndpoint && state.ready) || muted) return 'E74F';
   const mode = desk.settings.bar_icon || 'mixer';
-  if (mode === 'device' && state.ready && state.hasEndpoint && !requiresManualConfirmation) {
+  if (mode === 'device' && state.ready && state.hasEndpoint && !requiresManualConfirmation && state.endpointId) {
     return outputIcon({ name: state.activeOutputName });
   }
-  if (mode === 'level' && state.ready && state.hasEndpoint && state.masterAvailable && !requiresManualConfirmation) {
+  if (mode === 'level' && state.ready && state.hasEndpoint && state.masterAvailable && !requiresManualConfirmation && state.endpointId) {
     return volIcon(mv, muted);
   }
   return 'E9E9';
@@ -311,14 +433,15 @@ function splitDeviceName(fullName) {
 function shortDeviceLabel(fullName) {
   const parts = splitDeviceName(fullName);
   const label = parts.main || fullName || '';
-  return label.length > 10 ? label.slice(0, 10) + '…' : label;
+  const chars = Array.from(label);
+  return chars.length > 10 ? chars.slice(0, 10).join('') + '…' : label;
 }
 
 function localizedAppName(app) {
   if (app.sys) return t('系统声音', 'System Sounds');
   const k = String(app.name || '').toLowerCase();
   if (Object.prototype.hasOwnProperty.call(APP_LABELS, k)) {
-    return EN ? APP_LABELS[k][1] : APP_LABELS[k][0];
+    return ZH ? APP_LABELS[k][0] : APP_LABELS[k][1];
   }
   return app.name || String(app.id);
 }
@@ -361,8 +484,9 @@ function parseDGAudio(raw) {
   }
   outputs.sort((a, b) => {
     if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
-    const n = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
-    if (n !== 0) return n;
+    const an = a.name.toLowerCase();
+    const bn = b.name.toLowerCase();
+    if (an !== bn) return an < bn ? -1 : 1;
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
 
@@ -427,12 +551,12 @@ function parseSessions(raw, activeOnly) {
   let activeAppsCount = 0;
   const allMutedNonSysIds = [];
   const nonSys = [];
-  let sysApp = null;
+  const sysApps = [];
 
   for (let i = 0; i < order.length; i++) {
     const g = byId[order[i]];
     if (g.sys) {
-      sysApp = g;
+      sysApps.push(g);
       continue;
     }
     if (g.active) activeAppsCount++;
@@ -448,11 +572,12 @@ function parseSessions(raw, activeOnly) {
     if (an !== bn) return an < bn ? -1 : 1;
     return a.id - b.id;
   });
+  sysApps.sort((a, b) => a.id - b.id);
 
-  const appsTotal = nonSys.length + (sysApp ? 1 : 0);
-  const maxNonSys = sysApp ? MAX_APPS - 1 : MAX_APPS;
-  const apps = nonSys.slice(0, maxNonSys);
-  if (sysApp) apps.push(sysApp);
+  const appsTotal = nonSys.length + sysApps.length;
+  const reservedSys = Math.min(sysApps.length, MAX_APPS);
+  const maxNonSys = Math.max(0, MAX_APPS - reservedSys);
+  const apps = nonSys.slice(0, maxNonSys).concat(sysApps.slice(0, reservedSys));
 
   return {
     apps,
@@ -551,7 +676,18 @@ function appendAppsSection(els) {
   if (!state.hasEndpoint || !state.endpointId) {
     els.push({
       tag: 'text',
-      text: t('连接音频设备后可调节应用音量', 'Connect an audio device to adjust apps'),
+      text: dirtyTopology
+        ? t('正在同步新的音频设备…', 'Syncing new audio device…')
+        : t('连接音频设备后可调节应用音量', 'Connect an audio device to adjust apps'),
+      dim: true,
+    });
+    return;
+  }
+
+  if (state.appsStale) {
+    els.push({
+      tag: 'text',
+      text: t('应用音频会话尚未同步，请点击刷新重试', 'App audio sessions are out of sync; tap Refresh'),
       dim: true,
     });
     return;
@@ -674,6 +810,7 @@ function appendOutputsSection(els) {
 }
 
 function drawChrome() {
+  if (unloaded) return;
   const muted = !!state.master.mute;
   const mv = clampPct(state.master.vol);
   const usable =
@@ -694,13 +831,15 @@ function drawChrome() {
     tileSub = t('切换设备中…', 'Switching…');
   } else if (requiresManualConfirmation) {
     tileSub = t('需刷新确认', 'Tap Refresh');
+  } else if (!state.endpointId && dirtyTopology) {
+    tileSub = t('同步设备中…', 'Syncing…');
   } else if (!state.hasEndpoint) {
     tileSub = t('无音频设备', 'No audio device');
   } else if (!state.masterAvailable || !state.endpointId) {
     tileSub = t('音量不可用', 'Unavailable');
   } else if (muted) {
     tileSub = t('已静音', 'Muted');
-  } else if (state.shown && state.activeAppsCount > 0) {
+  } else if (state.shown && !state.appsStale && state.activeAppsCount > 0) {
     tileSub = t(`${mv}% · ${state.activeAppsCount} 个播放中`, `${mv}% · ${state.activeAppsCount} active`);
   } else {
     const devShort = shortDeviceLabel(state.activeOutputName);
@@ -733,6 +872,7 @@ function drawChrome() {
 }
 
 function drawPanel() {
+  if (unloaded) return;
   const muted = !!state.master.mute;
   const mv = clampPct(state.master.vol);
   const els = [];
@@ -784,6 +924,12 @@ function drawPanel() {
     els.push({
       tag: 'text',
       text: t('请点击刷新确认当前音频设备状态', 'Tap Refresh to confirm current audio device state'),
+      dim: true,
+    });
+  } else if (!state.endpointId && dirtyTopology) {
+    els.push({
+      tag: 'text',
+      text: t('音频设备已变更，正在同步最新状态…', 'Audio device changed; syncing state…'),
       dim: true,
     });
   } else if (!state.hasEndpoint) {
@@ -850,12 +996,8 @@ function draw(forcePanel = false) {
 function applyMasterSnapshot(parsed, isEndpointChanged) {
   if (isEndpointChanged) {
     endpointGen += 1;
-    resetAppTokens();
-    state.apps = [];
-    state.appsTotal = 0;
-    state.activeAppsCount = 0;
-    state.mutedAppsCount = 0;
-    state.allMutedNonSysIds = [];
+    masterIntentGen += 1;
+    invalidateAppsView();
   }
   state.hasEndpoint = parsed.hasEndpoint;
   state.masterAvailable = parsed.masterAvailable;
@@ -872,124 +1014,155 @@ function applyMasterSnapshot(parsed, isEndpointChanged) {
   };
 }
 
-async function refreshMasterOnly() {
-  if (
-    state.unsupported ||
-    !state.ready ||
-    state.switchingOutput ||
-    requiresManualConfirmation ||
-    fullRefreshInFlight ||
-    masterRefreshInFlight ||
-    hasPendingMutations()
-  ) {
+function mergePendingRead(req) {
+  if (!pendingRead) {
+    pendingRead = {
+      full: !!req.full,
+      silent: req.silent !== false,
+      force: !!req.force,
+      manualConfirm: !!req.manualConfirm,
+      confirmGen: req.confirmGen !== undefined ? req.confirmGen : manualConfirmGen,
+      reconciledError: req.reconciledError || '',
+      reconcileSwitch: !!req.reconcileSwitch,
+      reconcileSettings: !!req.reconcileSettings,
+      reconcilePlain: !!req.reconcilePlain,
+    };
     return;
   }
-
-  const seq = ++refreshSeq;
-  const gen = mutationGen;
-  const sVer = settingsVer;
-  let needFull = false;
-  masterRefreshInFlight = true;
-  try {
-    const raw = await desk.audio.get();
-    if (seq !== refreshSeq) return;
-    if (sVer !== settingsVer) {
-      mustReconcileSettings = true;
-      return;
-    }
-    if (
-      gen !== mutationGen ||
-      state.switchingOutput ||
-      requiresManualConfirmation ||
-      hasPendingMutations() ||
-      Date.now() - lastMasterSlideAt < VOLUME_ECHO_MS
-    ) {
-      return;
-    }
-
-    const parsed = parseDGAudio(raw);
-    const epChanged = parsed.endpointId !== state.endpointId || parsed.hasEndpoint !== state.hasEndpoint;
-    applyMasterSnapshot(parsed, epChanged);
-    if (epChanged && state.shown) {
-      needFull = true;
-    }
-  } catch (e) {
-    console.error('audio.get failed:', e && e.message ? e.message : String(e));
-  } finally {
-    if (seq === refreshSeq) {
-      masterRefreshInFlight = false;
-      draw();
-      if (!hasPendingMutations() && (mustReconcileSwitch || mustReconcileSettings || mustReconcileError || pendingDrainRefresh)) {
-        schedulePostDrainReconcile();
-      } else if (needFull && !hasPendingMutations() && !requiresManualConfirmation) {
-        refresh(true);
-      }
-    }
+  pendingRead.full = pendingRead.full || !!req.full;
+  pendingRead.silent = pendingRead.silent && req.silent !== false;
+  pendingRead.force = pendingRead.force || !!req.force;
+  if (req.manualConfirm) {
+    pendingRead.manualConfirm = true;
+    pendingRead.confirmGen = req.confirmGen !== undefined ? req.confirmGen : manualConfirmGen;
   }
+  if (req.reconciledError) pendingRead.reconciledError = req.reconciledError;
+  pendingRead.reconcileSwitch = pendingRead.reconcileSwitch || !!req.reconcileSwitch;
+  pendingRead.reconcileSettings = pendingRead.reconcileSettings || !!req.reconcileSettings;
+  pendingRead.reconcilePlain = pendingRead.reconcilePlain || !!req.reconcilePlain;
 }
 
-async function refresh(silent = false, opts = {}) {
-  if (state.unsupported) return;
-  if (!opts.force && hasPendingMutations()) {
+// 统一单飞读取调度：同一时刻最多 1 个在途读取，防止高频通知打满宿主 32 并发上限
+function requestRead(req = {}) {
+  if (state.unsupported || unloaded) return;
+  const normalized = {
+    full: req.full !== false,
+    silent: req.silent !== false,
+    force: !!req.force,
+    manualConfirm: !!req.manualConfirm,
+    confirmGen: req.confirmGen !== undefined ? req.confirmGen : manualConfirmGen,
+    reconciledError: req.reconciledError || '',
+    reconcileSwitch: !!req.reconcileSwitch,
+    reconcileSettings: !!req.reconcileSettings,
+    reconcilePlain: !!req.reconcilePlain,
+  };
+
+  if (!normalized.force && hasPendingMutations()) {
     pendingDrainRefresh = true;
-    if (opts.manualConfirm) {
-      pendingManualConfirm = true;
-      pendingManualConfirmGen = opts.confirmGen !== undefined ? opts.confirmGen : manualConfirmGen;
+    if (normalized.full) markDirtySessions();
+    if (normalized.manualConfirm) {
+      mergePendingRead(normalized);
     }
-    return;
-  }
-  if (fullRefreshInFlight && !opts.force) {
-    if (!silent) {
-      pendingManualRefresh = true;
-      if (opts.manualConfirm) {
-        pendingManualConfirm = true;
-        pendingManualConfirmGen = opts.confirmGen !== undefined ? opts.confirmGen : manualConfirmGen;
-      }
+    if (!normalized.silent) {
       state.loading = true;
       draw();
     }
     return;
   }
 
+  if (readInFlight) {
+    mergePendingRead(normalized);
+    if (!normalized.silent) {
+      state.loading = true;
+      draw();
+    }
+    return;
+  }
+
+  runSingleFlightRead(normalized);
+}
+
+function restoreObligations(opts, settingsChanged) {
+  if (opts.reconcileSwitch) mustReconcileSwitch = true;
+  if (opts.reconcileSettings || settingsChanged) mustReconcileSettings = true;
+  if (opts.reconcilePlain) pendingDrainRefresh = true;
+  if (opts.reconciledError) {
+    mustReconcileError = true;
+    mustReconcileErrorMsg = opts.reconciledError;
+  }
+}
+
+function startNextQueuedSwitchIfAny() {
+  if (!queuedOutputTargetId || state.switchingOutput || hasPendingMutations()) return false;
+  const nextId = queuedOutputTargetId;
+  queuedOutputTargetId = '';
+  if (state.hasEndpoint && state.endpointId === nextId && !requiresManualConfirmation) {
+    return false;
+  }
+  const outDev = state.outputs.find((o) => o.id === nextId);
+  if (!outDev) return false;
+  beginOutputSwitch(nextId);
+  return true;
+}
+
+async function runSingleFlightRead(opts) {
+  if (unloaded) return;
   const seq = ++refreshSeq;
   const gen = mutationGen;
   const sVer = settingsVer;
   const sGen = switchGen;
   const wasReady = state.ready;
   let becameReady = false;
-  fullRefreshInFlight = true;
-  masterRefreshInFlight = false;
-  if (!silent) {
+  const wantFull = opts.full || dirtyTopology || dirtySessions || mustReconcileApps || mustReconcileSettings || mustReconcileSwitch || !wasReady;
+  const startVolGen = volumeEventGen;
+  const startTopoGen = topologyEventGen;
+  let startSessGen = sessionsDirtyGen;
+
+  readInFlight = true;
+  if (!opts.silent) {
     state.loading = true;
     if (!opts.reconciledError && !requiresManualConfirmation) state.error = '';
     draw();
   }
+
   try {
+    // 阶段 1：仅拉取数据，绝不提前修改任何状态或清除门控标志
     const rawAudio = await desk.audio.get();
-    if (seq !== refreshSeq) return;
+    if (unloaded) return;
+    if (seq !== refreshSeq) {
+      restoreObligations(opts, sVer !== settingsVer);
+      return;
+    }
     if (sVer !== settingsVer) {
-      mustReconcileSettings = true;
-      if (opts.reconcilePlain) pendingDrainRefresh = true;
+      restoreObligations(opts, true);
       return;
     }
     if (gen !== mutationGen) {
-      if (opts.reconcileSwitch) mustReconcileSwitch = true;
-      if (opts.reconcileSettings) mustReconcileSettings = true;
-      if (opts.reconcilePlain) pendingDrainRefresh = true;
-      if (opts.reconciledError) {
-        mustReconcileError = true;
-        mustReconcileErrorMsg = opts.reconciledError;
-      }
+      restoreObligations(opts, false);
       return;
     }
     if (!opts.force && hasPendingMutations()) {
+      restoreObligations(opts, false);
       pendingDrainRefresh = true;
+      return;
+    }
+    if (!wantFull && elapsedSince(lastMasterSlideAt) < VOLUME_ECHO_MS) {
+      markDirtyMaster();
+      scheduleVolumeEchoCheck();
       return;
     }
 
     const parsed = parseDGAudio(rawAudio);
 
-    // 切换输出设备门控校验：确认系统默认端点已真正切换至目标端点
+    // 切换设备确认检查（若未切到目标设备且还有重试次数，直接退避重试，无需额外拉取 sessions）
+    let switchSettled = false;
+    let switchExhausted = false;
+    const isManualUnlock =
+      requiresManualConfirmation &&
+      opts.manualConfirm &&
+      opts.confirmGen === manualConfirmGen;
+    const stayLockedManual = requiresManualConfirmation && !isManualUnlock;
+
     if (state.switchingOutput) {
       if (hasQueuedOutput() || sGen !== switchGen) {
         mustReconcileSwitch = true;
@@ -1001,36 +1174,76 @@ async function refresh(silent = false, opts = {}) {
           mustReconcileSwitch = true;
           return;
         }
-        state.ready = true;
-        state.initFailed = false;
-        if (!wasReady) becameReady = true;
-        state.hasEndpoint = parsed.hasEndpoint;
-        state.outputs = parsed.outputs;
-        state.outputsTotal = parsed.outputsTotal;
-        state.outputsSig = parsed.outputsSig;
-        syncOutputTokens(state.outputs);
-        enterManualConfirmGate(
-          t('输出设备切换未生效，请点击刷新确认当前设备', 'Output switch did not take effect; tap Refresh to confirm')
-        );
-        if (opts.reconcileSettings) mustReconcileSettings = false;
-        if (opts.reconcilePlain) pendingDrainRefresh = false;
-        if (opts.reconciledError) {
-          mustReconcileError = false;
-          mustReconcileErrorMsg = '';
-        }
-        return;
+        switchExhausted = true;
+      } else {
+        switchSettled = true;
       }
-      state.switchingOutput = false;
-      expectedEndpointId = '';
-      switchRetryCount = 0;
-      mustReconcileSwitch = false;
-      requiresManualConfirmation = false;
-      manualConfirmReason = '';
-      if (postSwitchTimer) {
-        clearTimeout(postSwitchTimer);
-        postSwitchTimer = 0;
+    }
+
+    let parsedSessions = null;
+    let sessionsError = false;
+    const needSessions =
+      !switchExhausted &&
+      !stayLockedManual &&
+      parsed.hasEndpoint &&
+      (wantFull && (state.shown || !opts.silent || mustReconcileApps || dirtySessions || opts.reconciledError || opts.reconcileSwitch || opts.reconcileSettings || opts.reconcilePlain || isManualUnlock || !wasReady));
+
+    if (needSessions) {
+      startSessGen = sessionsDirtyGen;
+      try {
+        const rawSessions = await withTimeout(desk.audio.sessions(), SESSION_OP_TIMEOUT_MS, 'sessions_timeout');
+        parsedSessions = parseSessions(rawSessions, desk.settings.sessions === 'active');
+      } catch (se) {
+        sessionsError = true;
+        console.error('audio.sessions failed:', se && se.message ? se.message : String(se));
       }
-    } else if (requiresManualConfirmation && !(opts.manualConfirm && opts.confirmGen === manualConfirmGen)) {
+    }
+
+    // 阶段 1.5：无论 sessions 成功还是失败，统一在提交任何状态前复核代次与顺序
+    if (unloaded) return;
+    if (seq !== refreshSeq) {
+      restoreObligations(opts, sVer !== settingsVer);
+      return;
+    }
+    if (sVer !== settingsVer) {
+      restoreObligations(opts, true);
+      return;
+    }
+    if (gen !== mutationGen || sGen !== switchGen) {
+      restoreObligations(opts, false);
+      return;
+    }
+    if (!opts.force && hasPendingMutations()) {
+      restoreObligations(opts, false);
+      pendingDrainRefresh = true;
+      return;
+    }
+
+    // 阶段 2：原子提交状态
+    if (switchExhausted) {
+      state.ready = true;
+      state.initFailed = false;
+      if (!wasReady) becameReady = true;
+      state.hasEndpoint = parsed.hasEndpoint;
+      state.outputs = parsed.outputs;
+      state.outputsTotal = parsed.outputsTotal;
+      state.outputsSig = parsed.outputsSig;
+      syncOutputTokens(state.outputs);
+      const pendingNext = queuedOutputTargetId;
+      enterManualConfirmGate(
+        t('输出设备切换未生效，请点击刷新确认当前设备', 'Output switch did not take effect; tap Refresh to confirm')
+      );
+      if (pendingNext) queuedOutputTargetId = pendingNext;
+      if (opts.reconcileSettings) mustReconcileSettings = false;
+      if (opts.reconcilePlain) pendingDrainRefresh = false;
+      if (opts.reconciledError) {
+        mustReconcileError = false;
+        mustReconcileErrorMsg = '';
+      }
+      return;
+    }
+
+    if (stayLockedManual) {
       state.ready = true;
       state.initFailed = false;
       state.hasEndpoint = parsed.hasEndpoint;
@@ -1046,72 +1259,74 @@ async function refresh(silent = false, opts = {}) {
       }
       state.error = manualConfirmReason;
       return;
-    } else if (requiresManualConfirmation && opts.manualConfirm && opts.confirmGen === manualConfirmGen) {
-      requiresManualConfirmation = false;
-      manualConfirmReason = '';
     }
 
-    // 仅在面板打开、显式刷新或有端点需要读取会话时查询 sessions，降低后台调用
-    let parsedSessions = null;
-    let sessionsError = false;
-    const needSessions = parsed.hasEndpoint && (state.shown || !silent || opts.reconcileSettings || opts.reconcilePlain || opts.reconcileSwitch || !wasReady);
-    if (needSessions) {
-      try {
-        const rawSessions = await desk.audio.sessions();
-        if (seq !== refreshSeq) return;
-        if (sVer !== settingsVer) {
-          mustReconcileSettings = true;
-          if (opts.reconcilePlain) pendingDrainRefresh = true;
-          return;
-        }
-        if (gen !== mutationGen) {
-          if (opts.reconcileSwitch) mustReconcileSwitch = true;
-          if (opts.reconcileSettings) mustReconcileSettings = true;
-          if (opts.reconcilePlain) pendingDrainRefresh = true;
-          if (opts.reconciledError) {
-            mustReconcileError = true;
-            mustReconcileErrorMsg = opts.reconciledError;
-          }
-          return;
-        }
-        parsedSessions = parseSessions(rawSessions, desk.settings.sessions === 'active');
-      } catch (se) {
-        sessionsError = true;
-        console.error('audio.sessions failed:', se && se.message ? se.message : String(se));
+    if (switchSettled) {
+      state.switchingOutput = false;
+      expectedEndpointId = '';
+      switchRetryCount = 0;
+      mustReconcileSwitch = false;
+      requiresManualConfirmation = false;
+      manualConfirmReason = '';
+      if (postSwitchTimer) {
+        clearTimeout(postSwitchTimer);
+        postSwitchTimer = 0;
       }
+    } else if (isManualUnlock) {
+      requiresManualConfirmation = false;
+      manualConfirmReason = '';
     }
 
     const epChanged = parsed.endpointId !== state.endpointId || parsed.hasEndpoint !== state.hasEndpoint;
     applyMasterSnapshot(parsed, epChanged);
 
     if (!parsed.hasEndpoint) {
-      state.apps = [];
-      state.appsTotal = 0;
-      state.activeAppsCount = 0;
-      state.mutedAppsCount = 0;
-      state.allMutedNonSysIds = [];
-      resetAppTokens();
+      state.appsStale = false;
+      invalidateAppsView();
+      if (sessionsDirtyGen === startSessGen) dirtySessions = false;
+      mustReconcileApps = false;
     } else if (parsedSessions) {
+      state.appsStale = false;
       state.apps = parsedSessions.apps;
       state.appsTotal = parsedSessions.appsTotal;
       state.activeAppsCount = parsedSessions.activeAppsCount;
       state.allMutedNonSysIds = parsedSessions.allMutedNonSysIds;
       state.mutedAppsCount = parsedSessions.allMutedNonSysIds.length;
       syncAppTokens(state.apps);
+      if (sessionsDirtyGen === startSessGen) dirtySessions = false;
+      mustReconcileApps = false;
+    } else if (sessionsError) {
+      // sessions 读取失败时绝不保留过期乐观应用状态或宣称“已同步”
+      state.appsStale = true;
+      invalidateAppsView();
+      markDirtySessions();
+    } else if (epChanged) {
+      state.appsStale = true;
+      markDirtySessions();
     }
 
     state.ready = true;
     if (!wasReady) becameReady = true;
     state.initFailed = false;
 
+    if (volumeEventGen === startVolGen) dirtyMaster = false;
+    if (topologyEventGen === startTopoGen) dirtyTopology = false;
     if (opts.reconcileSwitch) mustReconcileSwitch = false;
     if (opts.reconcileSettings) mustReconcileSettings = false;
-    if (opts.reconcilePlain) pendingDrainRefresh = false;
+    if (opts.reconcilePlain && !sessionsError) pendingDrainRefresh = false;
+
     if (opts.reconciledError) {
-      mustReconcileError = false;
-      mustReconcileErrorMsg = '';
-      state.error = opts.reconciledError;
-    } else if (sessionsError && (!silent || state.shown)) {
+      if (mustReconcileApps && sessionsError) {
+        // 应用写失败且应用会话同步也失败：明确提示未能同步，不宣称已同步
+        mustReconcileError = false;
+        mustReconcileErrorMsg = '';
+        state.error = t('应用操作失败且无法同步会话状态，请点击刷新', 'App update failed and session sync failed; tap Refresh');
+      } else {
+        mustReconcileError = false;
+        mustReconcileErrorMsg = '';
+        state.error = opts.reconciledError;
+      }
+    } else if (sessionsError && (!opts.silent || state.shown)) {
       state.error = t('读取应用会话失败，请点击刷新重试', 'Failed to read app sessions; tap Refresh');
     } else if (!mustReconcileError) {
       state.error = '';
@@ -1120,21 +1335,17 @@ async function refresh(silent = false, opts = {}) {
     const msg = e && e.message ? e.message : String(e || 'audio_failed');
     console.error('audio status failed:', msg);
     if (seq === refreshSeq) {
-      if (gen !== mutationGen || sVer !== settingsVer) {
-        if (opts.reconcileSwitch) mustReconcileSwitch = true;
-        if (opts.reconcileSettings || sVer !== settingsVer) mustReconcileSettings = true;
-        if (opts.reconcilePlain) pendingDrainRefresh = true;
-        if (opts.reconciledError) {
-          mustReconcileError = true;
-          mustReconcileErrorMsg = opts.reconciledError;
-        }
+      if (gen !== mutationGen || sVer !== settingsVer || sGen !== switchGen) {
+        restoreObligations(opts, sVer !== settingsVer);
         return;
       }
       if (!state.ready) state.initFailed = true;
       if (state.switchingOutput && !hasQueuedOutput()) {
+        const pendingNext = queuedOutputTargetId;
         enterManualConfirmGate(
           t('输出设备已切换但同步新状态失败，请点击刷新确认', 'Output switched but state sync failed; tap Refresh to confirm')
         );
+        if (pendingNext) queuedOutputTargetId = pendingNext;
         if (opts.reconciledError) {
           mustReconcileError = false;
           mustReconcileErrorMsg = '';
@@ -1154,23 +1365,33 @@ async function refresh(silent = false, opts = {}) {
       } else if (opts.reconcilePlain) {
         pendingDrainRefresh = false;
         state.error = t('同步最新音频状态失败，请点击刷新重试', 'Failed to sync latest audio state; tap Refresh');
-      } else if (!silent || !state.ready) {
+      } else if (!opts.silent || !state.ready) {
         state.error = t('读取音频状态失败，请点击刷新重试', 'Failed to read audio state; tap Refresh');
       }
     }
   } finally {
-    if (seq === refreshSeq) {
-      fullRefreshInFlight = false;
-      state.loading = false;
-      draw(becameReady);
-      if (!hasPendingMutations() && (mustReconcileSwitch || mustReconcileSettings || mustReconcileError || pendingDrainRefresh)) {
+    readInFlight = false;
+    state.loading = false;
+    if (unloaded) return;
+    draw(becameReady);
+
+    // 若上一次设备切换已落地且期间有更新的目标设备请求，串行发起下一个切换
+    if (startNextQueuedSwitchIfAny()) {
+      // queued switch started
+    } else if (!hasPendingMutations()) {
+      if (mustReconcileSwitch || mustReconcileSettings || mustReconcileError || pendingDrainRefresh) {
         schedulePostDrainReconcile();
-      } else if (pendingManualRefresh && !hasPendingMutations()) {
-        const wantConfirm = pendingManualConfirm;
-        const wantConfirmGen = pendingManualConfirmGen;
-        pendingManualRefresh = false;
-        pendingManualConfirm = false;
-        refresh(false, { manualConfirm: wantConfirm, confirmGen: wantConfirmGen });
+      } else if (pendingRead) {
+        const nextReq = pendingRead;
+        pendingRead = null;
+        requestRead(nextReq);
+      } else if (!eventSyncTimer && !requiresManualConfirmation && !state.switchingOutput && (dirtyTopology || dirtyMaster || (state.shown && dirtySessions))) {
+        const needFull = dirtyTopology || (state.shown && dirtySessions);
+        if (!needFull && elapsedSince(lastMasterSlideAt) < VOLUME_ECHO_MS) {
+          scheduleVolumeEchoCheck();
+        } else {
+          requestRead({ full: needFull, silent: true });
+        }
       }
     }
   }
@@ -1178,7 +1399,9 @@ async function refresh(silent = false, opts = {}) {
 
 function schedulePostDrainReconcile() {
   if (hasPendingMutations()) return;
-  if (!mustReconcileError && !mustReconcileSwitch && !mustReconcileSettings && !pendingDrainRefresh) return;
+  const hasReconcile = mustReconcileError || mustReconcileSwitch || mustReconcileSettings || pendingDrainRefresh;
+  const hasDirty = !requiresManualConfirmation && !state.switchingOutput && (dirtyTopology || dirtyMaster || (state.shown && dirtySessions));
+  if (!hasReconcile && !hasDirty && !pendingRead) return;
 
   if (postSwitchTimer) {
     clearTimeout(postSwitchTimer);
@@ -1192,13 +1415,17 @@ function schedulePostDrainReconcile() {
     const isSwitch = mustReconcileSwitch;
     const isSettings = mustReconcileSettings;
     const isPlain = pendingDrainRefresh;
-    const isManualConfirm = pendingManualConfirm;
-    const confirmGen = pendingManualConfirmGen;
-    if (!errMsg && !isSwitch && !isSettings && !isPlain) return;
-    pendingManualConfirm = false;
-    refresh(true, {
-      force: true,
-      manualConfirm: isManualConfirm,
+    const p = pendingRead;
+    pendingRead = null;
+    const needFull = !!(errMsg || isSwitch || isSettings || isPlain || dirtyTopology || mustReconcileApps || (state.shown && dirtySessions) || (p && p.full));
+    const isManual = !!(p && p.manualConfirm);
+    const confirmGen = p ? p.confirmGen : manualConfirmGen;
+    if (!needFull && !dirtyMaster) return;
+    requestRead({
+      full: needFull,
+      silent: p ? p.silent : true,
+      force: !!(errMsg || isSwitch || isSettings || isPlain || isManual),
+      manualConfirm: isManual,
       confirmGen,
       reconciledError: errMsg || '',
       reconcileSwitch: isSwitch,
@@ -1215,20 +1442,25 @@ function schedulePostDrainReconcile() {
   }
 }
 
-function handleMutationFailure(syncedZh, syncedEn) {
+function handleMutationFailure(syncedZh, syncedEn, isAppOp = false, myEpGen = endpointGen) {
+  if (unloaded) return;
+  if (myEpGen !== endpointGen || state.switchingOutput || requiresManualConfirmation) return;
   mustReconcileError = true;
   mustReconcileErrorMsg = t(syncedZh, syncedEn);
+  if (isAppOp) {
+    mustReconcileApps = true;
+    markDirtySessions();
+  }
   state.error = t('操作失败，正在同步当前状态…', 'Update failed; syncing state…');
   draw();
 }
 
 async function drainMutationQueue() {
-  if (queueRunning) return;
+  if (queueRunning || unloaded) return;
   queueRunning = true;
   try {
-    while (mutationQueue.length > 0) {
+    while (mutationQueue.length > 0 && !unloaded) {
       const item = mutationQueue.shift();
-      // 非切换设备命令在真正执行前复核端点代次与门控，防止跨端点误写
       if (item.key !== 'output') {
         if (state.switchingOutput || requiresManualConfirmation || item.epGen !== endpointGen) {
           continue;
@@ -1236,12 +1468,14 @@ async function drainMutationQueue() {
       }
       try {
         const res = await item.run();
+        if (unloaded) return;
         if (item.onSuccess) item.onSuccess(res);
         if (state.error && !mustReconcileError && !requiresManualConfirmation) {
           state.error = '';
           draw();
         }
       } catch (e) {
+        if (unloaded) return;
         const msg = e && e.message ? e.message : String(e || 'mutation_failed');
         console.error('audio mutation failed:', msg);
         if (item.onError) item.onError(msg);
@@ -1249,7 +1483,9 @@ async function drainMutationQueue() {
     }
   } finally {
     queueRunning = false;
-    schedulePostDrainReconcile();
+    if (!unloaded && !startNextQueuedSwitchIfAny()) {
+      schedulePostDrainReconcile();
+    }
   }
 }
 
@@ -1266,6 +1502,7 @@ function enqueueMutation(key, epGen, run, opts = {}) {
   mutationQueue.push({
     key,
     epGen,
+    meta: opts.meta || null,
     run,
     onSuccess: opts.onSuccess,
     onError: opts.onError,
@@ -1274,7 +1511,8 @@ function enqueueMutation(key, epGen, run, opts = {}) {
 }
 
 function emitSliderNow(sliderKey, enqueueFn) {
-  const now = Date.now();
+  if (unloaded) return;
+  const now = nowMs();
   sliderLastEmit[sliderKey] = now;
   lastSlideAt = now;
   if (sliderKey === 'master') lastMasterSlideAt = now;
@@ -1282,16 +1520,14 @@ function emitSliderNow(sliderKey, enqueueFn) {
 }
 
 function scheduleSlider(sliderKey, enqueueFn, isMuteOnly = false) {
-  const now = Date.now();
-  const last = sliderLastEmit[sliderKey] || 0;
-  const elapsed = now - last;
+  const elapsed = elapsedSince(sliderLastEmit[sliderKey]);
 
   if (pendingSliders[sliderKey]) {
     clearTimeout(pendingSliders[sliderKey].timer);
     delete pendingSliders[sliderKey];
   }
 
-  // 30ms 极低节流：首帧 0ms 直发，每个 ~100ms 拖动采样几乎零延迟跟手
+  // 30ms 极低节流（对系统时钟回拨免疫）：首帧 0ms 直发，每个 ~100ms 拖动采样几乎零延迟跟手
   if (elapsed >= SLIDER_THROTTLE_MS && !queueRunning) {
     emitSliderNow(sliderKey, enqueueFn);
     return;
@@ -1322,23 +1558,56 @@ function flushPendingSlider(sliderKey) {
   emitSliderNow(sliderKey, entry.enqueueFn);
 }
 
-function verifyReturnedMasterEndpoint(rawAudio, expectedEp) {
+// 校验 desk.audio.set() 返回的真实硬件快照，防止静默 COM 失败污染 confirmedVol 或跨端点误写
+function reconcileReturnedMaster(rawAudio, ep, myEpGen, myMasterIntent, expectedVol, expectedMute, failZh, failEn) {
+  if (unloaded || myEpGen !== endpointGen || state.switchingOutput || requiresManualConfirmation || state.endpointId !== ep) {
+    return;
+  }
+
+  let parsed = null;
   try {
-    const parsed = parseDGAudio(rawAudio);
-    if (parsed.endpointId !== expectedEp) {
-      pendingDrainRefresh = true;
-      return null;
-    }
-    return parsed;
+    parsed = parseDGAudio(rawAudio);
   } catch {
-    return null;
+    handleMutationFailure(failZh, failEn, false, myEpGen);
+    return;
+  }
+
+  if (parsed.endpointId !== ep) {
+    suspendForExternalOutputChange();
+    scheduleEventSync(true);
+    return;
+  }
+
+  if (!parsed.masterAvailable) {
+    handleMutationFailure(failZh, failEn, false, myEpGen);
+    return;
+  }
+
+  const actualVol = parsed.master.vol;
+  const actualMute = parsed.master.mute;
+  state.master.confirmedVol = actualVol;
+
+  const volMismatch = expectedVol !== null && Math.abs(actualVol - expectedVol) > 1;
+  const muteMismatch = expectedMute !== null && actualMute !== expectedMute;
+
+  if (myMasterIntent === masterIntentGen) {
+    if (volMismatch || muteMismatch) {
+      state.master.vol = actualVol;
+      state.master.mute = actualMute;
+      handleMutationFailure(failZh, failEn, false, myEpGen);
+      return;
+    }
+    state.master.vol = actualVol;
+    state.master.mute = actualMute;
+    draw();
   }
 }
 
 function applyMasterMute(targetMute) {
   if (requiresManualConfirmation || !state.masterAvailable || !state.endpointId) return;
   ++mutationGen;
-  const now = Date.now();
+  const myMasterIntent = ++masterIntentGen;
+  const now = nowMs();
   lastSlideAt = now;
   lastMasterSlideAt = now;
   const ep = state.endpointId;
@@ -1356,62 +1625,134 @@ function applyMasterMute(targetMute) {
   }
   enqueueMutation(`mastermute:${ep}`, myEpGen, () => desk.audio.set({ mute: targetMute }), {
     onSuccess: (rawAudio) => {
-      if (myEpGen !== endpointGen || state.endpointId !== ep) return;
-      const parsed = verifyReturnedMasterEndpoint(rawAudio, ep);
-      if (parsed && parsed.masterAvailable && !pendingSliders.master && !mutationQueue.some((x) => x.key === `master:${ep}`)) {
-        state.master.confirmedVol = parsed.master.vol;
-        state.master.vol = parsed.master.vol;
-        state.master.mute = parsed.master.mute;
-        draw();
-      }
+      reconcileReturnedMaster(
+        rawAudio,
+        ep,
+        myEpGen,
+        myMasterIntent,
+        null,
+        targetMute,
+        '切换静音失败，已同步当前状态',
+        'Failed to toggle mute; state synced'
+      );
     },
-    onError: () => handleMutationFailure('切换静音失败，已同步当前状态', 'Failed to toggle mute; state synced'),
+    onError: () => handleMutationFailure('切换静音失败，已同步当前状态', 'Failed to toggle mute; state synced', false, myEpGen),
+  });
+}
+
+function beginOutputSwitch(targetId) {
+  ++mutationGen;
+  ++switchGen;
+  ++endpointGen;
+  ++masterIntentGen;
+  ++manualConfirmGen;
+  const mySwitchGen = switchGen;
+  expectedEndpointId = targetId;
+  switchRetryCount = 0;
+  requiresManualConfirmation = false;
+  manualConfirmReason = '';
+  pendingRead = null;
+  cancelAllPendingSliders();
+  dropAllNonOutputMutations();
+  lastSlideAt = 0;
+  lastMasterSlideAt = 0;
+  delete sliderLastEmit.master;
+
+  state.switchingOutput = true;
+  state.endpointId = '';
+  state.masterAvailable = false;
+  state.appsStale = false;
+  invalidateAppsView();
+  markDirtyTopology();
+  state.loading = true;
+  state.error = '';
+  draw();
+
+  enqueueMutation('output', endpointGen, async () => {
+    const ok = await desk.audio.output(targetId);
+    if (ok !== true) throw new Error('output_rejected');
+    return true;
+  }, {
+    onSuccess: () => {
+      if (mySwitchGen !== switchGen) return;
+      state.outputs.forEach((o) => {
+        o.isDefault = o.id === targetId;
+      });
+      const activeOut = state.outputs.find((o) => o.id === targetId);
+      if (activeOut) state.activeOutputName = activeOut.name || '';
+      mustReconcileSwitch = true;
+      draw();
+    },
+    onError: () => {
+      if (mySwitchGen !== switchGen) return;
+      const pendingNext = queuedOutputTargetId;
+      enterManualConfirmGate(
+        t('切换输出设备失败，请点击刷新确认当前设备', 'Failed to switch output; tap Refresh to confirm')
+      );
+      if (pendingNext) queuedOutputTargetId = pendingNext;
+      draw();
+    },
   });
 }
 
 function scheduleEventSync(isOutputsEvent) {
-  if (state.unsupported || requiresManualConfirmation) return;
-  if (isOutputsEvent) pendingEventFull = true;
+  if (state.unsupported || unloaded) return;
+  if (isOutputsEvent) {
+    markDirtyTopology();
+  } else {
+    markDirtyMaster();
+  }
+  if (requiresManualConfirmation) return;
+
   if (eventSyncTimer) clearTimeout(eventSyncTimer);
   eventSyncTimer = setTimeout(() => {
     eventSyncTimer = 0;
-    const isFull = pendingEventFull;
-    pendingEventFull = false;
-    if (requiresManualConfirmation) return;
+    if (unloaded || requiresManualConfirmation) return;
     if (state.switchingOutput) {
-      if (isFull && !hasPendingMutations()) {
+      if (dirtyTopology && !hasPendingMutations()) {
         if (postSwitchTimer) {
           clearTimeout(postSwitchTimer);
           postSwitchTimer = 0;
         }
-        refresh(true, { force: true, reconcileSwitch: true });
+        requestRead({ full: true, silent: true, force: true, reconcileSwitch: true });
       }
       return;
     }
     if (hasPendingMutations()) {
-      if (isFull) pendingDrainRefresh = true;
+      pendingDrainRefresh = true;
       return;
     }
-    if (isFull) {
-      refresh(true);
-    } else if (Date.now() - lastMasterSlideAt < VOLUME_ECHO_MS) {
-      scheduleVolumeEchoCheck();
-    } else {
-      refreshMasterOnly();
+    if (dirtyTopology) {
+      requestRead({ full: true, silent: true });
+    } else if (dirtyMaster) {
+      if (elapsedSince(lastMasterSlideAt) < VOLUME_ECHO_MS) {
+        scheduleVolumeEchoCheck();
+      } else {
+        requestRead({ full: false, silent: true });
+      }
     }
   }, EVENT_DEBOUNCE_MS);
 }
 
 function scheduleVolumeEchoCheck() {
+  if (unloaded) return;
   if (volumeEchoTimer) clearTimeout(volumeEchoTimer);
   volumeEchoTimer = setTimeout(() => {
     volumeEchoTimer = 0;
-    if (requiresManualConfirmation || state.switchingOutput || hasPendingMasterOrSwitch()) return;
-    if (Date.now() - lastMasterSlideAt < VOLUME_ECHO_MS) {
+    if (unloaded || requiresManualConfirmation || state.switchingOutput) return;
+    if (hasPendingMasterOrSwitch()) {
+      markDirtyMaster();
+      pendingDrainRefresh = true;
+      return;
+    }
+    const elapsed = elapsedSince(lastMasterSlideAt);
+    if (elapsed < VOLUME_ECHO_MS) {
       scheduleVolumeEchoCheck();
       return;
     }
-    refreshMasterOnly();
+    if (dirtyMaster) {
+      requestRead({ full: false, silent: true });
+    }
   }, VOLUME_ECHO_MS + 40);
 }
 
@@ -1436,18 +1777,16 @@ function register(ev, fn) {
 }
 
 register('act', ({ act, text }) => {
-  if (state.unsupported) return;
+  if (state.unsupported || unloaded) return;
 
   if (act === 'refresh') {
-    if (hasPendingMutations()) {
-      pendingDrainRefresh = true;
-      pendingManualConfirm = true;
-      pendingManualConfirmGen = manualConfirmGen;
-      state.loading = true;
-      draw();
-    } else {
-      refresh(false, { manualConfirm: true, confirmGen: manualConfirmGen });
-    }
+    markDirtySessions();
+    requestRead({
+      full: true,
+      silent: false,
+      manualConfirm: true,
+      confirmGen: manualConfirmGen,
+    });
     return;
   }
 
@@ -1459,7 +1798,7 @@ register('act', ({ act, text }) => {
   }
 
   if (!state.ready) {
-    if (!fullRefreshInFlight) refresh(false, { manualConfirm: true, confirmGen: manualConfirmGen });
+    requestRead({ full: true, silent: false, manualConfirm: true, confirmGen: manualConfirmGen });
     return;
   }
 
@@ -1472,63 +1811,18 @@ register('act', ({ act, text }) => {
       outDev.isDefault &&
       !state.switchingOutput &&
       !requiresManualConfirmation &&
+      !dirtyTopology &&
       state.endpointId === targetId
     ) {
       return;
     }
-    ++mutationGen;
-    ++switchGen;
-    ++endpointGen;
-    ++manualConfirmGen;
-    const mySwitchGen = switchGen;
-    expectedEndpointId = targetId;
-    switchRetryCount = 0;
-    requiresManualConfirmation = false;
-    manualConfirmReason = '';
-    pendingManualConfirm = false;
-    pendingManualRefresh = false;
-    cancelAllPendingSliders();
-    dropAllNonOutputMutations();
-    lastSlideAt = 0;
-    lastMasterSlideAt = 0;
-    delete sliderLastEmit.master;
-
-    state.switchingOutput = true;
-    state.endpointId = '';
-    state.masterAvailable = false;
-    state.apps = [];
-    state.appsTotal = 0;
-    state.activeAppsCount = 0;
-    state.mutedAppsCount = 0;
-    state.allMutedNonSysIds = [];
-    resetAppTokens();
-    state.loading = true;
-    state.error = '';
-    draw();
-
-    enqueueMutation('output', endpointGen, async () => {
-      const ok = await desk.audio.output(targetId);
-      if (ok === false) throw new Error('output_rejected');
-      return true;
-    }, {
-      onSuccess: () => {
-        if (mySwitchGen !== switchGen) return;
-        state.outputs.forEach((o) => {
-          o.isDefault = o.id === targetId;
-        });
-        const activeOut = state.outputs.find((o) => o.id === targetId);
-        if (activeOut) state.activeOutputName = activeOut.name || '';
-        mustReconcileSwitch = true;
-        draw();
-      },
-      onError: () => {
-        if (mySwitchGen !== switchGen) return;
-        enterManualConfirmGate(
-          t('切换输出设备失败，请点击刷新确认当前设备', 'Failed to switch output; tap Refresh to confirm')
-        );
-        draw();
-      },
-    });
+    // 串行化物理输出切换：已有切换在途时仅记录最新目标，待当前切换落地后再发，避免后台线程乱序回写
+    if (state.switchingOutput) {
+      queuedOutputTargetId = targetId === expectedEndpointId ? '' : targetId;
+      return;
+    }
+    queuedOutputTargetId = '';
+    beginOutputSwitch(targetId);
     return;
   }
 
@@ -1575,7 +1869,8 @@ register('act', ({ act, text }) => {
     if (!state.masterAvailable) return;
     const v = Math.max(1, Math.min(100, Math.round(Number(parts[2]) || 0)));
     ++mutationGen;
-    const now = Date.now();
+    const myMasterIntent = ++masterIntentGen;
+    const now = nowMs();
     lastSlideAt = now;
     lastMasterSlideAt = now;
     const ep = state.endpointId;
@@ -1589,15 +1884,18 @@ register('act', ({ act, text }) => {
     draw();
     enqueueMutation(`master:${ep}`, myEpGen, () => desk.audio.set({ volume: scalarFromPct(v), mute: false }), {
       onSuccess: (rawAudio) => {
-        if (myEpGen !== endpointGen || state.endpointId !== ep) return;
-        verifyReturnedMasterEndpoint(rawAudio, ep);
-        state.master.confirmedVol = v;
-        if (!pendingSliders.master && !mutationQueue.some((x) => x.key === `master:${ep}`)) {
-          state.master.vol = state.master.confirmedVol;
-          draw();
-        }
+        reconcileReturnedMaster(
+          rawAudio,
+          ep,
+          myEpGen,
+          myMasterIntent,
+          v,
+          false,
+          '主音量调节失败，已同步当前状态',
+          'Failed to set master volume; state synced'
+        );
       },
-      onError: () => handleMutationFailure('主音量调节失败，已同步当前状态', 'Failed to set master volume; state synced'),
+      onError: () => handleMutationFailure('主音量调节失败，已同步当前状态', 'Failed to set master volume; state synced', false, myEpGen),
     });
     return;
   }
@@ -1609,7 +1907,8 @@ register('act', ({ act, text }) => {
     }
     if (!state.masterAvailable) return;
     ++mutationGen;
-    const now = Date.now();
+    const myMasterIntent = ++masterIntentGen;
+    const now = nowMs();
     lastSlideAt = now;
     lastMasterSlideAt = now;
     const ep = state.endpointId;
@@ -1633,15 +1932,18 @@ register('act', ({ act, text }) => {
         () => (v === 0 ? desk.audio.set({ mute: true }) : desk.audio.set({ volume: scalarFromPct(v), mute: false })),
         {
           onSuccess: (rawAudio) => {
-            if (myEpGen !== endpointGen || state.endpointId !== ep) return;
-            verifyReturnedMasterEndpoint(rawAudio, ep);
-            if (v > 0) state.master.confirmedVol = v;
-            if (!pendingSliders.master && !mutationQueue.some((x) => x.key === `master:${ep}`)) {
-              state.master.vol = state.master.confirmedVol;
-              draw();
-            }
+            reconcileReturnedMaster(
+              rawAudio,
+              ep,
+              myEpGen,
+              myMasterIntent,
+              v === 0 ? null : v,
+              v === 0 ? true : false,
+              '主音量调节失败，已同步当前状态',
+              'Failed to set master volume; state synced'
+            );
           },
-          onError: () => handleMutationFailure('主音量调节失败，已同步当前状态', 'Failed to set master volume; state synced'),
+          onError: () => handleMutationFailure('主音量调节失败，已同步当前状态', 'Failed to set master volume; state synced', false, myEpGen),
         }
       );
     }, v === 0);
@@ -1649,21 +1951,34 @@ register('act', ({ act, text }) => {
   }
 
   if (act && act.startsWith('unmute_all:')) {
-    if (Number(act.slice(11)) !== endpointGen) {
+    if (Number(act.slice(11)) !== endpointGen || state.appsStale) {
       draw();
       return;
     }
     const ep = state.endpointId;
     const myEpGen = endpointGen;
-    const targetIds = state.allMutedNonSysIds.slice();
+    const targetSet = new Set(state.allMutedNonSysIds);
     for (let i = 0; i < state.apps.length; i++) {
       const a = state.apps[i];
-      if (!a.sys && a.mute && !targetIds.includes(a.id)) targetIds.push(a.id);
+      if (!a.sys && a.mute) targetSet.add(a.id);
     }
+
+    // 合并队列中尚未执行的单应用取消静音与先前批量取消静音目标，防止被丢弃
+    for (let i = 0; i < mutationQueue.length; i++) {
+      const m = mutationQueue[i];
+      if (!m.meta) continue;
+      if (m.meta.kind === 'appmute' && m.meta.ep === ep && !m.meta.isSys && m.meta.targetMute === false) {
+        targetSet.add(m.meta.appId);
+      } else if (m.meta.kind === 'unmuteall' && m.meta.ep === ep && Array.isArray(m.meta.targetIds)) {
+        for (let j = 0; j < m.meta.targetIds.length; j++) targetSet.add(m.meta.targetIds[j]);
+      }
+    }
+
+    const targetIds = Array.from(targetSet);
     if (targetIds.length === 0) return;
 
     ++mutationGen;
-    lastSlideAt = Date.now();
+    lastSlideAt = nowMs();
     for (let i = 0; i < state.apps.length; i++) {
       const a = state.apps[i];
       if (a.sys) continue;
@@ -1673,42 +1988,71 @@ register('act', ({ act, text }) => {
       } else {
         flushPendingSlider(sk);
       }
-      dropQueuedByKey(`appmute:${ep}:${a.id}`);
       if (a.mute) {
         a.mute = false;
         a.vol = a.confirmedVol;
       }
     }
+
+    // 移除已被本次并集接管的非系统应用静音/取消静音队列项
+    for (let i = mutationQueue.length - 1; i >= 0; i--) {
+      const m = mutationQueue[i];
+      if (m.meta && m.meta.kind === 'appmute' && m.meta.ep === ep && !m.meta.isSys) {
+        mutationQueue.splice(i, 1);
+      }
+    }
+
     state.allMutedNonSysIds = [];
     state.mutedAppsCount = 0;
     state.error = '';
     draw();
 
-    enqueueMutation(`unmuteall:${ep}`, myEpGen, async () => {
-      let failed = 0;
-      for (let i = 0; i < targetIds.length; i++) {
-        if (myEpGen !== endpointGen || state.switchingOutput || requiresManualConfirmation) {
-          return { aborted: true };
+    enqueueMutation(
+      `unmuteall:${ep}`,
+      myEpGen,
+      async () => {
+        const startedAt = nowMs();
+        let failed = 0;
+        for (let i = 0; i < targetIds.length; i++) {
+          if (unloaded || myEpGen !== endpointGen || state.switchingOutput || requiresManualConfirmation) {
+            return { aborted: true };
+          }
+          const rem = BULK_UNMUTE_DEADLINE_MS - elapsedSince(startedAt);
+          if (rem <= 0) {
+            failed += targetIds.length - i;
+            break;
+          }
+          try {
+            const ok = await withTimeout(
+              desk.audio.setSession(targetIds[i], { mute: false }),
+              Math.min(SESSION_OP_TIMEOUT_MS, rem),
+              'session_timeout'
+            );
+            if (ok !== true) failed++;
+          } catch {
+            failed++;
+          }
         }
-        try {
-          const ok = await desk.audio.setSession(targetIds[i], { mute: false });
-          if (ok === false) failed++;
-        } catch {
-          failed++;
-        }
-      }
-      if (failed > 0) throw new Error('partial_failure');
-      return { aborted: false };
-    }, {
-      onSuccess: () => {
-        pendingDrainRefresh = true;
+        if (failed > 0) throw new Error('partial_failure');
+        return { aborted: false };
       },
-      onError: () => handleMutationFailure('取消全部应用静音失败，已同步当前状态', 'Failed to unmute all apps; state synced'),
-    });
+      {
+        meta: { kind: 'unmuteall', ep, targetIds },
+        onSuccess: (res) => {
+          if ((res && res.aborted) || myEpGen !== endpointGen || state.switchingOutput || requiresManualConfirmation) {
+            return;
+          }
+          markDirtySessions();
+          pendingDrainRefresh = true;
+        },
+        onError: () => handleMutationFailure('取消全部应用静音失败，已同步当前状态', 'Failed to unmute all apps; state synced', true, myEpGen),
+      }
+    );
     return;
   }
 
   if (act && act.startsWith('appmute:')) {
+    if (state.appsStale) return;
     const ep = state.endpointId;
     const myEpGen = endpointGen;
     const tok = act.slice(8);
@@ -1716,7 +2060,7 @@ register('act', ({ act, text }) => {
     const app = appId !== undefined ? state.apps.find((a) => a.id === appId) : null;
     if (!app) return;
     ++mutationGen;
-    lastSlideAt = Date.now();
+    lastSlideAt = nowMs();
     // 开关开启 (text === '1') 表示声音开启，关闭 (text === '0') 表示静音
     const targetMute = text === '0';
     app.mute = targetMute;
@@ -1735,25 +2079,36 @@ register('act', ({ act, text }) => {
     }
     state.error = '';
     draw();
-    enqueueMutation(`appmute:${ep}:${app.id}`, myEpGen, async () => {
-      const ok = await desk.audio.setSession(app.id, { mute: targetMute });
-      if (ok === false) throw new Error('set_session_failed');
-      return true;
-    }, {
-      onSuccess: () => {
-        if (myEpGen !== endpointGen || state.endpointId !== ep) return;
-        const cur = state.apps.find((a) => a.id === app.id);
-        if (cur && !pendingSliders[sk] && !mutationQueue.some((x) => x.key === `app:${ep}:${app.id}`)) {
-          cur.vol = cur.confirmedVol;
-          draw();
-        }
+    enqueueMutation(
+      `appmute:${ep}:${app.id}`,
+      myEpGen,
+      async () => {
+        const ok = await withTimeout(
+          desk.audio.setSession(app.id, { mute: targetMute }),
+          SESSION_OP_TIMEOUT_MS,
+          'session_timeout'
+        );
+        if (ok !== true) throw new Error('set_session_failed');
+        return true;
       },
-      onError: () => handleMutationFailure('切换应用静音失败，已同步当前状态', 'Failed to toggle app mute; state synced'),
-    });
+      {
+        meta: { kind: 'appmute', ep, appId: app.id, isSys: !!app.sys, targetMute },
+        onSuccess: () => {
+          if (myEpGen !== endpointGen || state.endpointId !== ep) return;
+          const cur = state.apps.find((a) => a.id === app.id);
+          if (cur && !pendingSliders[sk] && !mutationQueue.some((x) => x.key === `app:${ep}:${app.id}`)) {
+            cur.vol = cur.confirmedVol;
+            draw();
+          }
+        },
+        onError: () => handleMutationFailure('切换应用静音失败，已同步当前状态', 'Failed to toggle app mute; state synced', true, myEpGen),
+      }
+    );
     return;
   }
 
   if (act && act.startsWith('app:')) {
+    if (state.appsStale) return;
     const ep = state.endpointId;
     const myEpGen = endpointGen;
     const tok = act.slice(4);
@@ -1761,7 +2116,7 @@ register('act', ({ act, text }) => {
     const app = appId !== undefined ? state.apps.find((a) => a.id === appId) : null;
     if (!app) return;
     ++mutationGen;
-    lastSlideAt = Date.now();
+    lastSlideAt = nowMs();
     const v = clampPct(text);
     if (v === 0) {
       app.vol = app.confirmedVol;
@@ -1782,11 +2137,16 @@ register('act', ({ act, text }) => {
         myEpGen,
         async () => {
           const opts = v === 0 ? { mute: true } : { volume: scalarFromPct(v), mute: false };
-          const ok = await desk.audio.setSession(app.id, opts);
-          if (ok === false) throw new Error('set_session_failed');
+          const ok = await withTimeout(
+            desk.audio.setSession(app.id, opts),
+            SESSION_OP_TIMEOUT_MS,
+            'session_timeout'
+          );
+          if (ok !== true) throw new Error('set_session_failed');
           return true;
         },
         {
+          meta: v === 0 ? { kind: 'appmute', ep, appId: app.id, isSys: !!app.sys, targetMute: true } : null,
           onSuccess: () => {
             if (myEpGen !== endpointGen || state.endpointId !== ep) return;
             const cur = state.apps.find((a) => a.id === app.id);
@@ -1798,7 +2158,7 @@ register('act', ({ act, text }) => {
               }
             }
           },
-          onError: () => handleMutationFailure('应用音量调节失败，已同步当前状态', 'Failed to set app volume; state synced'),
+          onError: () => handleMutationFailure('应用音量调节失败，已同步当前状态', 'Failed to set app volume; state synced', true, myEpGen),
         }
       );
     }, v === 0);
@@ -1806,6 +2166,7 @@ register('act', ({ act, text }) => {
 });
 
 register('set', () => {
+  if (unloaded) return;
   const nextSessions = desk.settings.sessions || 'all';
   const needReload = nextSessions !== lastSessionsSetting;
   lastSessionsSetting = nextSessions;
@@ -1813,10 +2174,11 @@ register('set', () => {
   if (needReload && !state.unsupported) {
     settingsVer += 1;
     mustReconcileSettings = true;
+    markDirtySessions();
     if (hasPendingMutations()) {
       schedulePostDrainReconcile();
     } else {
-      refresh(true, { force: true, reconcileSettings: true });
+      requestRead({ full: true, silent: true, force: true, reconcileSettings: true });
     }
   }
 });
@@ -1824,37 +2186,50 @@ register('set', () => {
 register('theme', () => draw(true));
 
 register('volume', () => scheduleEventSync(false));
-register('outputs', () => scheduleEventSync(true));
+
+register('outputs', () => {
+  if (state.unsupported || unloaded) return;
+  if (!state.switchingOutput && !requiresManualConfirmation) {
+    // 外部设备变更立即中止并作废旧端点上的排队写操作，待新端点确认后恢复控件
+    suspendForExternalOutputChange();
+  }
+  scheduleEventSync(true);
+});
 
 register('show', () => {
+  if (unloaded) return;
   state.shown = true;
   drawPanel();
   if (state.unsupported) return;
   if (requiresManualConfirmation) {
     // 人工确认门控期间不自动刷新，等待用户明确点击「刷新」或重新选择设备
   } else if (state.switchingOutput) {
-    if (!hasPendingMutations() && !fullRefreshInFlight && !postSwitchTimer) {
+    if (!hasPendingMutations() && !readInFlight && !postSwitchTimer) {
       schedulePostDrainReconcile();
     }
   } else if (!hasPendingMutations()) {
-    refresh(false);
+    markDirtySessions();
+    requestRead({ full: true, silent: false });
   } else {
+    markDirtySessions();
     pendingDrainRefresh = true;
   }
   clearInterval(panelTimer);
   panelTimer = setInterval(() => {
     if (
+      !unloaded &&
       !state.switchingOutput &&
       !requiresManualConfirmation &&
       !hasPendingMutations() &&
-      Date.now() - lastSlideAt > 1200
+      elapsedSince(lastSlideAt) > 1200
     ) {
-      refresh(true);
+      requestRead({ full: true, silent: true });
     }
   }, PANEL_POLL_MS);
 });
 
 register('hide', () => {
+  if (unloaded) return;
   state.shown = false;
   clearInterval(panelTimer);
   panelTimer = 0;
@@ -1863,11 +2238,17 @@ register('hide', () => {
 });
 
 register('unload', () => {
+  unloaded = true;
   clearInterval(panelTimer);
   clearTimeout(postSwitchTimer);
   clearTimeout(eventSyncTimer);
   clearTimeout(volumeEchoTimer);
+  panelTimer = 0;
+  postSwitchTimer = 0;
+  eventSyncTimer = 0;
+  volumeEchoTimer = 0;
   cancelAllPendingSliders();
+  mutationQueue.length = 0;
   for (let i = 0; i < cleanups.length; i++) {
     try { cleanups[i](); } catch {}
   }
@@ -1876,5 +2257,5 @@ register('unload', () => {
 
 draw(true);
 if (HAS_NATIVE_AUDIO) {
-  refresh(true);
+  requestRead({ full: true, silent: true });
 }
