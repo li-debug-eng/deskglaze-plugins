@@ -6,6 +6,7 @@ const MAX_OUTPUTS = 24;
 const MAX_MENU_OUTPUTS = 12;
 const MAX_MENU_ITEMS = 30;
 const VOLUME_PRESETS = [25, 50, 75, 100];
+const SLIDER_THROTTLE_MS = 180;
 const HELPER_COOLDOWN_MS = 5 * 60 * 1000;
 const FULL_BG_SYNC_MS = 5 * 60 * 1000;
 const SWITCH_BACKOFF_MS = [350, 500, 800, 1200];
@@ -110,6 +111,7 @@ let outIdByToken = Object.create(null);
 let appTokenByKey = Object.create(null);
 let appKeyByToken = Object.create(null);
 const pendingSliders = Object.create(null);
+const sliderLastEmit = Object.create(null);
 const mutationQueue = [];
 
 function t(zh, en) {
@@ -150,6 +152,9 @@ function applyDiscoveredHelper(res) {
 function resetAppTokens() {
   appTokenByKey = Object.create(null);
   appKeyByToken = Object.create(null);
+  for (const k of Object.keys(sliderLastEmit)) {
+    if (k.startsWith('app:')) delete sliderLastEmit[k];
+  }
 }
 
 function syncOutputTokens(outputs) {
@@ -176,6 +181,11 @@ function syncAppTokens(apps) {
   }
   appTokenByKey = nextByKey;
   appKeyByToken = nextByTok;
+  for (const k of Object.keys(sliderLastEmit)) {
+    if (k.startsWith('app:') && !nextByKey[k.slice(4)]) {
+      delete sliderLastEmit[k];
+    }
+  }
 }
 
 function enterManualConfirmGate(reason) {
@@ -202,6 +212,7 @@ function enterManualConfirmGate(reason) {
   state.activeAppsCount = 0;
   state.mutedAppsCount = 0;
   resetAppTokens();
+  delete sliderLastEmit.master;
   topologyDirty = true;
   state.error = reason;
 }
@@ -1292,14 +1303,37 @@ function enqueueMutation(key, args, opts = {}) {
   drainMutationQueue();
 }
 
-function scheduleSlider(sliderKey, enqueueFn, isMuteOnly = false, delayMs = 220) {
+function emitSliderNow(sliderKey, enqueueFn) {
+  const now = Date.now();
+  sliderLastEmit[sliderKey] = now;
+  lastSlideAt = now;
+  enqueueFn();
+}
+
+function scheduleSlider(sliderKey, enqueueFn, isMuteOnly = false) {
+  const now = Date.now();
+  const last = sliderLastEmit[sliderKey] || 0;
+  const elapsed = now - last;
+
   if (pendingSliders[sliderKey]) {
     clearTimeout(pendingSliders[sliderKey].timer);
+    delete pendingSliders[sliderKey];
   }
+
+  // 节流首帧：超过节流窗口且队列空闲时立即写入，拖动中实时生效
+  if (elapsed >= SLIDER_THROTTLE_MS && !queueRunning) {
+    emitSliderNow(sliderKey, enqueueFn);
+    return;
+  }
+
+  // 节流尾帧：队列忙或窗口期内合并为最新值，确保拖动中途持续追帧且松手落到最终值
+  const waitMs = elapsed >= SLIDER_THROTTLE_MS
+    ? 80
+    : Math.max(40, SLIDER_THROTTLE_MS - elapsed);
   const timer = setTimeout(() => {
     delete pendingSliders[sliderKey];
-    enqueueFn();
-  }, delayMs);
+    emitSliderNow(sliderKey, enqueueFn);
+  }, waitMs);
   pendingSliders[sliderKey] = { timer, enqueueFn, isMuteOnly };
 }
 
@@ -1315,7 +1349,7 @@ function flushPendingSlider(sliderKey) {
   if (!entry) return;
   clearTimeout(entry.timer);
   delete pendingSliders[sliderKey];
-  entry.enqueueFn();
+  emitSliderNow(sliderKey, entry.enqueueFn);
 }
 
 function flushAllPendingSliders() {
@@ -1437,8 +1471,9 @@ desk.on('act', ({ act, text }) => {
     manualConfirmReason = '';
     pendingManualConfirm = false;
     pendingManualRefresh = false;
-    lastSlideAt = 0;
     flushAllPendingSliders();
+    lastSlideAt = 0;
+    delete sliderLastEmit.master;
     // 切换开始即失效旧端点与旧主音量快照，直到目标端点真实状态到达前禁止主音量/应用写入
     state.switchingOutput = true;
     state.endpointId = '';
