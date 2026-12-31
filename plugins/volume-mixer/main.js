@@ -321,7 +321,7 @@ function withTimeout(promise, ms, errCode) {
   });
 }
 
-function callNativeSessions() {
+function callNativeSessions(isLateCompensation = false) {
   if (activeSessionsPromise) {
     return Promise.reject(new Error('sessions_busy'));
   }
@@ -330,8 +330,8 @@ function callNativeSessions() {
   let timedOut = false;
   const onNativeSettled = () => {
     if (activeSessionsPromise === nativeP) activeSessionsPromise = null;
-    if (timedOut && !unloaded) {
-      // 超时 sessions() 滞后结算：记录代次绑定的一次性对账义务，避免隐藏或排队期间被搁浅
+    // 同一迟返补偿链最多自动补偿一次；若补偿读取本身再次超时则停止循环，等待新外部事件或手动刷新
+    if (timedOut && !isLateCompensation && !unloaded) {
       appReconcileGen += 1;
       pendingLateReconcileGen = appReconcileGen;
       markDirtySessions();
@@ -343,6 +343,7 @@ function callNativeSessions() {
             force: true,
             reconcileApps: appsFailureBlocked,
             reconcileLateGen: pendingLateReconcileGen,
+            isLateCompensation: true,
           });
         }
       }
@@ -505,7 +506,7 @@ function invalidateAppsView() {
   resetAppTokens();
 }
 
-// 收到外部 outputs 变更或检测到返回端点变化时立即作废旧端点写权限与排队写操作
+// 收到外部 outputs 变更或检测到返回端点变化时立即作废旧端点写权限、旧输出令牌与排队写操作
 function suspendForExternalOutputChange() {
   endpointGen += 1;
   masterIntentGen += 1;
@@ -517,6 +518,8 @@ function suspendForExternalOutputChange() {
   state.masterAvailable = false;
   state.appsStale = true;
   invalidateAppsView();
+  outTokenById = Object.create(null);
+  outIdByToken = Object.create(null);
   markDirtyTopology();
   draw();
 }
@@ -589,13 +592,32 @@ function volIcon(vol, mute) {
   return 'E995';
 }
 
+function isMasterUsable() {
+  return (
+    !state.unsupported &&
+    state.ready &&
+    !requiresManualConfirmation &&
+    !dirtyTopology &&
+    !mustReconcileMaster &&
+    state.hasEndpoint &&
+    !!state.endpointId &&
+    state.masterAvailable &&
+    !state.switchingOutput
+  );
+}
+
 function barIcon(mv, muted) {
-  if ((!state.hasEndpoint && state.ready) || (!mustReconcileMaster && muted)) return 'E74F';
+  if (!state.ready || state.switchingOutput || requiresManualConfirmation || dirtyTopology || mustReconcileMaster) {
+    return 'E9E9';
+  }
+  if (!state.hasEndpoint) return 'E74F';
+  if (!isMasterUsable()) return 'E9E9';
+  if (muted) return 'E74F';
   const mode = desk.settings.bar_icon || 'mixer';
-  if (mode === 'device' && state.ready && state.hasEndpoint && !requiresManualConfirmation && !dirtyTopology && !mustReconcileMaster && state.endpointId) {
+  if (mode === 'device') {
     return outputIcon({ name: state.activeOutputName });
   }
-  if (mode === 'level' && state.ready && state.hasEndpoint && state.masterAvailable && !requiresManualConfirmation && !dirtyTopology && !mustReconcileMaster && state.endpointId) {
+  if (mode === 'level') {
     return volIcon(mv, muted);
   }
   return 'E9E9';
@@ -831,7 +853,7 @@ function buildMenu(mv, muted) {
     }
   }
 
-  if (state.outputs.length > 0) {
+  if (state.outputs.length > 0 && (!dirtyTopology || state.switchingOutput || requiresManualConfirmation)) {
     if (items.length > 0) items.push({ sep: true });
     const count = Math.min(state.outputs.length, MAX_MENU_OUTPUTS);
     for (let i = 0; i < count; i++) {
@@ -1026,6 +1048,8 @@ function appendAppsSection(els) {
 
 function appendOutputsSection(els) {
   if (state.outputs.length === 0) return;
+  // 外部拓扑未同步/同步失败期间禁用过时的输出设备列表，防止误切回旧设备
+  if (dirtyTopology && !state.switchingOutput && !requiresManualConfirmation) return;
   els.push({
     tag: 'title',
     text: t('输出设备', 'Output devices'),
@@ -1061,16 +1085,7 @@ function drawChrome() {
   if (unloaded) return;
   const muted = !!state.master.mute;
   const mv = clampPct(state.master.vol);
-  const usable =
-    !state.unsupported &&
-    state.ready &&
-    !requiresManualConfirmation &&
-    !dirtyTopology &&
-    !mustReconcileMaster &&
-    state.hasEndpoint &&
-    !!state.endpointId &&
-    state.masterAvailable &&
-    !state.switchingOutput;
+  const usable = isMasterUsable();
 
   let tileSub;
   if (state.unsupported) {
@@ -1102,9 +1117,13 @@ function drawChrome() {
     tileSub = `⚠ ${tileSub}`;
   }
 
+  const showMutedIcon =
+    (usable && muted) ||
+    (state.ready && !state.switchingOutput && !requiresManualConfirmation && !dirtyTopology && !state.hasEndpoint);
+
   desk.control({
     text: tileSub,
-    icon: (!state.hasEndpoint && state.ready) || (!mustReconcileMaster && muted) ? 'E74F' : 'E9E9',
+    icon: showMutedIcon ? 'E74F' : 'E9E9',
     check: usable && !muted,
     act: `toggle_mute:${endpointGen}`,
   });
@@ -1291,6 +1310,7 @@ function mergePendingRead(req) {
       reconcileMaster: !!req.reconcileMaster,
       reconcileApps: !!req.reconcileApps,
       reconcileLateGen: reqLateGen,
+      isLateCompensation: !!req.isLateCompensation,
       reconcileSwitchGen: reqSwitchGen,
       reconcileSettings: !!req.reconcileSettings,
       reconcilePlain: !!req.reconcilePlain,
@@ -1310,6 +1330,8 @@ function mergePendingRead(req) {
   pendingRead.reconcileMaster = pendingRead.reconcileMaster || !!req.reconcileMaster;
   pendingRead.reconcileApps = pendingRead.reconcileApps || !!req.reconcileApps;
   if (reqLateGen > pendingRead.reconcileLateGen) pendingRead.reconcileLateGen = reqLateGen;
+  // 只要合并进了非迟返补偿的新触发源（如手动刷新/新事件），就解除单次补偿限制
+  pendingRead.isLateCompensation = pendingRead.isLateCompensation && !!req.isLateCompensation;
   if (reqSwitchGen > pendingRead.reconcileSwitchGen) pendingRead.reconcileSwitchGen = reqSwitchGen;
   pendingRead.reconcileSettings = pendingRead.reconcileSettings || !!req.reconcileSettings;
   pendingRead.reconcilePlain = pendingRead.reconcilePlain || !!req.reconcilePlain;
@@ -1330,6 +1352,7 @@ function requestRead(req = {}) {
     reconcileMaster: !!req.reconcileMaster,
     reconcileApps: !!req.reconcileApps,
     reconcileLateGen: req.reconcileLateGen || 0,
+    isLateCompensation: !!req.isLateCompensation,
     reconcileSwitchGen: req.reconcileSwitchGen || 0,
     reconcileSettings: !!req.reconcileSettings,
     reconcilePlain: !!req.reconcilePlain,
@@ -1372,11 +1395,8 @@ function restoreObligations(opts, settingsChanged) {
   if (opts.reconcileSettings || settingsChanged) mustReconcileSettings = true;
   if (opts.reconcileMaster) mustReconcileMaster = true;
   if (opts.reconcileApps) appsFailureBlocked = true;
-  if (opts.reconcileLateGen && opts.reconcileLateGen >= lastAttemptedLateReconcileGen) {
-    if (opts.reconcileLateGen > pendingLateReconcileGen) {
-      pendingLateReconcileGen = opts.reconcileLateGen;
-    }
-    lastAttemptedLateReconcileGen = Math.min(lastAttemptedLateReconcileGen, opts.reconcileLateGen - 1);
+  if (opts.reconcileLateGen && opts.reconcileLateGen > pendingLateReconcileGen) {
+    pendingLateReconcileGen = opts.reconcileLateGen;
   }
   if (opts.reconcilePlain) pendingDrainRefresh = true;
   if (opts.reconciledError) {
@@ -1415,6 +1435,7 @@ async function runSingleFlightRead(opts) {
     opts.reconcileSwitchGen === switchGen
   );
   const startLateGen = Math.max(pendingLateReconcileGen, opts.reconcileLateGen || 0);
+  let claimedLateGen = startLateGen;
   const hasLateObligation = startLateGen > lastAttemptedLateReconcileGen;
   const wantFull = opts.full || dirtyTopology || dirtySessions || appsFailureBlocked || opts.reconcileApps || hasLateObligation || mustReconcileSettings || hasActiveSwitchReconcile() || activeOptSwitch || !wasReady;
   const startVolGen = volumeEventGen;
@@ -1426,9 +1447,6 @@ async function runSingleFlightRead(opts) {
   if (wantFull) {
     lastAttemptedTopoGen = Math.max(lastAttemptedTopoGen, startTopoGen);
     lastAttemptedSessGen = Math.max(lastAttemptedSessGen, startSessGen);
-    if (!requiresManualConfirmation && !state.switchingOutput) {
-      lastAttemptedLateReconcileGen = Math.max(lastAttemptedLateReconcileGen, startLateGen);
-    }
   }
 
   readInFlight = true;
@@ -1442,7 +1460,7 @@ async function runSingleFlightRead(opts) {
   }
 
   try {
-    // 阶段 1：拉取主音频快照；在因 mutationGen/settingsVer/echo 丢弃前先检测物理端点漂移
+    // 阶段 1：拉取主音频快照；在因设置/写入/确认等原因丢弃或解锁前，优先检测锁定态或常规态端点漂移
     const rawAudio = await desk.audio.get();
     if (unloaded) return;
     if (seq !== refreshSeq || topologyEventGen !== startTopoGen) {
@@ -1455,6 +1473,32 @@ async function runSingleFlightRead(opts) {
     }
 
     const parsed = parseDGAudio(rawAudio);
+
+    // 人工确认门控期间只要 get() 发现拓扑签名变化，无论设置版本是否变更或是否携带旧确认请求，
+    // 都必须先刷新列表、轮换确认代次与输出令牌，并作废旧拓扑上的确认请求
+    if (requiresManualConfirmation && parsed.outputsSig !== state.outputsSig) {
+      state.ready = true;
+      state.initFailed = false;
+      state.hasEndpoint = parsed.hasEndpoint;
+      state.outputs = parsed.outputs;
+      state.outputsTotal = parsed.outputsTotal;
+      state.outputsSig = parsed.outputsSig;
+      manualConfirmGen += 1;
+      rotateOutputTokens();
+      if (pendingRead && pendingRead.manualConfirm) {
+        pendingRead.manualConfirm = false;
+      }
+      reconcileSwitchGen = 0;
+      if (opts.reconcileSettings || sVer !== settingsVer) mustReconcileSettings = false;
+      if (opts.reconcilePlain) pendingDrainRefresh = false;
+      if (opts.reconciledError) {
+        mustReconcileError = false;
+        mustReconcileErrorMsg = '';
+      }
+      setError(manualConfirmReason, 'gate');
+      return;
+    }
+
     const prevEndpointId = state.endpointId;
     const prevHasEndpoint = state.hasEndpoint;
     const epChanged = parsed.endpointId !== prevEndpointId || parsed.hasEndpoint !== prevHasEndpoint;
@@ -1470,7 +1514,7 @@ async function runSingleFlightRead(opts) {
     const shouldDiscardForEcho = !wantFull && elapsedSince(lastMasterSlideAt) < VOLUME_ECHO_MS;
 
     if (drifted) {
-      // 只要 get() 已返回不同默认端点，无论本次读取是否继续提交，都必须立刻吊销旧端点控件，阻止跨端点写入
+      // 只要 get() 已返回不同默认端点，无论本次读取是否继续提交，都必须立刻吊销旧端点控件与旧输出令牌
       if (shouldDiscardForMutation || shouldDiscardForSettings || shouldDiscardForPending || !wantFull) {
         suspendForExternalOutputChange();
         scheduleEventSync(true);
@@ -1486,6 +1530,8 @@ async function runSingleFlightRead(opts) {
       state.masterAvailable = false;
       state.appsStale = true;
       invalidateAppsView();
+      outTokenById = Object.create(null);
+      outIdByToken = Object.create(null);
       draw();
     }
 
@@ -1545,10 +1591,10 @@ async function runSingleFlightRead(opts) {
     if (needSessions) {
       startSessGen = sessionsDirtyGen;
       startAppReconcileGen = appReconcileGen;
+      claimedLateGen = Math.max(claimedLateGen, pendingLateReconcileGen);
       lastAttemptedSessGen = Math.max(lastAttemptedSessGen, startSessGen);
-      lastAttemptedLateReconcileGen = Math.max(lastAttemptedLateReconcileGen, pendingLateReconcileGen);
       try {
-        const rawSessions = await callNativeSessions();
+        const rawSessions = await callNativeSessions(!!opts.isLateCompensation);
         parsedSessions = parseSessions(rawSessions, desk.settings.sessions === 'active');
       } catch (se) {
         sessionsError = true;
@@ -1603,23 +1649,13 @@ async function runSingleFlightRead(opts) {
     }
 
     if (stayLockedManual) {
-      const sigChanged = parsed.outputsSig !== state.outputsSig;
       state.ready = true;
       state.initFailed = false;
       state.hasEndpoint = parsed.hasEndpoint;
       state.outputs = parsed.outputs;
       state.outputsTotal = parsed.outputsTotal;
       state.outputsSig = parsed.outputsSig;
-      if (sigChanged) {
-        // 锁定期间通过静默/设置读取发现静默拓扑漂移：轮换确认代次与输出令牌，并作废旧拓扑上的待确认请求
-        manualConfirmGen += 1;
-        rotateOutputTokens();
-        if (pendingRead && pendingRead.manualConfirm) {
-          pendingRead.manualConfirm = false;
-        }
-      } else {
-        syncOutputTokens(state.outputs);
-      }
+      syncOutputTokens(state.outputs);
       reconcileSwitchGen = 0;
       if (opts.reconcileSettings) mustReconcileSettings = false;
       if (opts.reconcilePlain) pendingDrainRefresh = false;
@@ -1664,10 +1700,13 @@ async function runSingleFlightRead(opts) {
       state.appsStale = false;
       invalidateAppsView();
       if (sessionsDirtyGen === startSessGen) dirtySessions = false;
-      if (!appReconcileAdvancedDuringRead) appsFailureBlocked = false;
+      if (!appReconcileAdvancedDuringRead) {
+        appsFailureBlocked = false;
+        lastAttemptedLateReconcileGen = Math.max(lastAttemptedLateReconcileGen, claimedLateGen);
+      }
     } else if (parsedSessions) {
       if (appReconcileAdvancedDuringRead) {
-        // sessions() 在途期间有滞后原生写入完成或新应用失败：严禁提交旧快照解锁控件
+        // sessions() 在途期间有滞后原生写入完成或新应用失败：严禁提交旧快照解锁控件，并保留最新迟返代次待下一轮补齐
         state.appsStale = true;
         invalidateAppsView();
         dirtySessions = true;
@@ -1683,13 +1722,15 @@ async function runSingleFlightRead(opts) {
         syncAppTokens(state.apps);
         if (sessionsDirtyGen === startSessGen) dirtySessions = false;
         appsFailureBlocked = false;
+        lastAttemptedLateReconcileGen = Math.max(lastAttemptedLateReconcileGen, claimedLateGen);
       }
     } else if (sessionsError) {
-      // sessions 读取失败时绝不保留过期乐观应用状态，且不自增 sessionsDirtyGen 避免立即死循环重试
+      // sessions 读取真实失败：消费本轮已尝试的迟返代次，防止死循环重试
       state.appsStale = true;
       invalidateAppsView();
       dirtySessions = true;
       if (hadAppReconcile) appsFailureBlocked = true;
+      lastAttemptedLateReconcileGen = Math.max(lastAttemptedLateReconcileGen, claimedLateGen);
     } else if (epChanged) {
       state.appsStale = true;
       dirtySessions = true;
@@ -1744,6 +1785,10 @@ async function runSingleFlightRead(opts) {
         return;
       }
       if (!state.ready) state.initFailed = true;
+      if (wantFull && !requiresManualConfirmation && !state.switchingOutput) {
+        // 读取真实失败（未被并发变更丢弃）才消费本轮迟返代次，防止失败死循环
+        lastAttemptedLateReconcileGen = Math.max(lastAttemptedLateReconcileGen, claimedLateGen);
+      }
       const hadAppReconcile = !!(appsFailureBlocked || opts.reconcileApps);
       const hadMasterReconcile = !!(mustReconcileMaster || opts.reconcileMaster);
       if (hadAppReconcile) {
@@ -1831,6 +1876,7 @@ async function runSingleFlightRead(opts) {
               force: hasFreshLate,
               reconcileApps: appsFailureBlocked,
               reconcileLateGen: hasFreshLate ? pendingLateReconcileGen : 0,
+              isLateCompensation: hasFreshLate && !hasFreshTopo && !hasFreshMaster && !hasFreshSess,
             });
           }
         }
@@ -1868,13 +1914,16 @@ function schedulePostDrainReconcile() {
     const isPlain = pendingDrainRefresh;
     const isMaster = mustReconcileMaster;
     const isApps = appsFailureBlocked;
-    const lateGen = !requiresManualConfirmation && !state.switchingOutput && hasPendingLateReconcile() ? pendingLateReconcileGen : 0;
     const p = pendingRead;
     pendingRead = null;
+    const lateGen = !requiresManualConfirmation && !state.switchingOutput
+      ? Math.max(hasPendingLateReconcile() ? pendingLateReconcileGen : 0, (p && p.reconcileLateGen) || 0)
+      : 0;
     const needFull = !!(errMsg || swGen || isSettings || isPlain || isApps || lateGen || dirtyTopology || (state.shown && dirtySessions) || (p && p.full));
     const isManualConfirm = !!(p && p.manualConfirm);
     const isManualRefresh = !!(p && p.manualRefresh);
     const confirmGen = p ? p.confirmGen : manualConfirmGen;
+    const isLateComp = !!(lateGen && !errMsg && !swGen && !isSettings && !isPlain && !isApps && !isManualConfirm && !isManualRefresh && (!p || p.isLateCompensation));
     if (!needFull && !dirtyMaster && !isMaster) return;
     requestRead({
       full: needFull,
@@ -1887,6 +1936,7 @@ function schedulePostDrainReconcile() {
       reconcileMaster: isMaster,
       reconcileApps: isApps,
       reconcileLateGen: lateGen,
+      isLateCompensation: isLateComp,
       reconcileSwitchGen: swGen,
       reconcileSettings: isSettings,
       reconcilePlain: isPlain,
@@ -1942,9 +1992,9 @@ async function drainMutationQueue() {
       try {
         const res = await item.run();
         if (unloaded) return;
-        if (item.onSuccess) item.onSuccess(res);
+        const confirmed = item.onSuccess ? item.onSuccess(res) === true : false;
         if (
-          item.key !== 'output' &&
+          confirmed &&
           state.error &&
           !mustReconcileError &&
           !requiresManualConfirmation &&
@@ -2039,10 +2089,11 @@ function flushPendingSlider(sliderKey) {
   emitSliderNow(sliderKey, entry.enqueueFn);
 }
 
-// 校验 desk.audio.set() 返回的真实硬件快照，防止静默 COM 失败污染 confirmedVol 或跨端点误写
+// 校验 desk.audio.set() 返回的真实硬件快照，防止静默 COM 失败污染 confirmedVol 或跨端点误写；
+// 仅当硬件返回与最新意图完全匹配时返回 true（用于安全清除历史错误）
 function reconcileReturnedMaster(rawAudio, ep, myEpGen, myMasterIntent, expectedVol, prevConfirmedVol, expectedMute, failZh, failEn) {
   if (unloaded || myEpGen !== endpointGen || state.switchingOutput || requiresManualConfirmation || dirtyTopology || state.endpointId !== ep) {
-    return;
+    return false;
   }
 
   let parsed = null;
@@ -2050,18 +2101,18 @@ function reconcileReturnedMaster(rawAudio, ep, myEpGen, myMasterIntent, expected
     parsed = parseDGAudio(rawAudio);
   } catch {
     handleMutationFailure(failZh, failEn, false, myEpGen);
-    return;
+    return false;
   }
 
   if (parsed.endpointId !== ep) {
     suspendForExternalOutputChange();
     scheduleEventSync(true);
-    return;
+    return false;
   }
 
   if (!parsed.masterAvailable) {
     handleMutationFailure(failZh, failEn, false, myEpGen);
-    return;
+    return false;
   }
 
   const actualVol = parsed.master.vol;
@@ -2084,12 +2135,14 @@ function reconcileReturnedMaster(rawAudio, ep, myEpGen, myMasterIntent, expected
       state.master.vol = actualVol;
       state.master.mute = actualMute;
       handleMutationFailure(failZh, failEn, false, myEpGen);
-      return;
+      return false;
     }
     state.master.vol = actualVol;
     state.master.mute = actualMute;
     draw();
+    return true;
   }
+  return false;
 }
 
 function applyMasterMute(targetMute) {
@@ -2112,7 +2165,7 @@ function applyMasterMute(targetMute) {
     flushPendingSlider('master');
   }
   enqueueMutation(`mastermute:${ep}`, myEpGen, () => desk.audio.set({ mute: targetMute }), {
-    onSuccess: (rawAudio) => {
+    onSuccess: (rawAudio) =>
       reconcileReturnedMaster(
         rawAudio,
         ep,
@@ -2123,8 +2176,7 @@ function applyMasterMute(targetMute) {
         targetMute,
         '切换静音失败，已同步当前状态',
         'Failed to toggle mute; state synced'
-      );
-    },
+      ),
     onError: () => handleMutationFailure('切换静音失败，已同步当前状态', 'Failed to toggle mute; state synced', false, myEpGen),
   });
 }
@@ -2316,6 +2368,11 @@ register('act', ({ act, text }) => {
   }
 
   if (act && act.startsWith('out:')) {
+    // 外部拓扑失效且尚未同步完成期间禁止操作旧输出设备（保留主动切换排队及人工确认重选）
+    if (dirtyTopology && !state.switchingOutput && !requiresManualConfirmation) {
+      draw();
+      return;
+    }
     const tok = act.slice(4);
     const targetId = outIdByToken[tok];
     const outDev = targetId ? state.outputs.find((o) => o.id === targetId) : null;
@@ -2399,7 +2456,7 @@ register('act', ({ act, text }) => {
       prevConfirmedAtSend = state.master.confirmedVol;
       return desk.audio.set({ volume: scalarFromPct(v), mute: false });
     }, {
-      onSuccess: (rawAudio) => {
+      onSuccess: (rawAudio) =>
         reconcileReturnedMaster(
           rawAudio,
           ep,
@@ -2410,8 +2467,7 @@ register('act', ({ act, text }) => {
           false,
           '主音量调节失败，已同步当前状态',
           'Failed to set master volume; state synced'
-        );
-      },
+        ),
       onError: () => handleMutationFailure('主音量调节失败，已同步当前状态', 'Failed to set master volume; state synced', false, myEpGen),
     });
     return;
@@ -2451,7 +2507,7 @@ register('act', ({ act, text }) => {
           return v === 0 ? desk.audio.set({ mute: true }) : desk.audio.set({ volume: scalarFromPct(v), mute: false });
         },
         {
-          onSuccess: (rawAudio) => {
+          onSuccess: (rawAudio) =>
             reconcileReturnedMaster(
               rawAudio,
               ep,
@@ -2462,8 +2518,7 @@ register('act', ({ act, text }) => {
               v === 0 ? true : false,
               '主音量调节失败，已同步当前状态',
               'Failed to set master volume; state synced'
-            );
-          },
+            ),
           onError: () => handleMutationFailure('主音量调节失败，已同步当前状态', 'Failed to set master volume; state synced', false, myEpGen),
         }
       );
@@ -2622,10 +2677,11 @@ register('act', ({ act, text }) => {
         meta: { kind: 'unmuteall', ep, targetIds },
         onSuccess: (res) => {
           if ((res && res.aborted) || myEpGen !== endpointGen || state.switchingOutput || requiresManualConfirmation || dirtyTopology) {
-            return;
+            return false;
           }
           markDirtySessions();
           pendingDrainRefresh = true;
+          return true;
         },
         onError: () => handleMutationFailure('取消全部应用静音失败，已同步当前状态', 'Failed to unmute all apps; state synced', true, myEpGen),
       }
@@ -2672,12 +2728,13 @@ register('act', ({ act, text }) => {
       {
         meta: { kind: 'appmute', ep, appId: app.id, isSys: !!app.sys, targetMute },
         onSuccess: () => {
-          if (myEpGen !== endpointGen || state.endpointId !== ep) return;
+          if (myEpGen !== endpointGen || state.endpointId !== ep) return false;
           const cur = state.apps.find((a) => a.id === app.id);
           if (cur && !pendingSliders[sk] && !mutationQueue.some((x) => x.key === `app:${ep}:${app.id}`)) {
             cur.vol = cur.confirmedVol;
             draw();
           }
+          return true;
         },
         onError: () => handleMutationFailure('切换应用静音失败，已同步当前状态', 'Failed to toggle app mute; state synced', true, myEpGen),
       }
@@ -2727,7 +2784,7 @@ register('act', ({ act, text }) => {
         {
           meta: v === 0 ? { kind: 'appmute', ep, appId: app.id, isSys: !!app.sys, targetMute: true } : null,
           onSuccess: () => {
-            if (myEpGen !== endpointGen || state.endpointId !== ep) return;
+            if (myEpGen !== endpointGen || state.endpointId !== ep) return false;
             const cur = state.apps.find((a) => a.id === app.id);
             if (cur) {
               if (v > 0) cur.confirmedVol = v;
@@ -2736,6 +2793,7 @@ register('act', ({ act, text }) => {
                 draw();
               }
             }
+            return true;
           },
           onError: () => handleMutationFailure('应用音量调节失败，已同步当前状态', 'Failed to set app volume; state synced', true, myEpGen),
         }
