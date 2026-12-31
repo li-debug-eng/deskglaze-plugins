@@ -46,7 +46,7 @@ function possibleSecret(text) {
   return /-----BEGIN [^\r\n]{0,96}PRIVATE KEY-----/i.test(text)
     || /(?:^|[^A-Za-z0-9_])(?:gh[pous]_|github_pat_|sk-(?:proj-|ant-)?|AIza|AKIA|ASIA|xox[bpar]-|glpat-|npm_)/.test(text)
     || /(?:^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.test(text)
-    || /\b(?:authorization\s*:|bearer\s+\S{8,})/i.test(text);
+    || /\b(?:authorization["']?\s*:|bearer\s+\S{8,})/i.test(text);
 }
 
 // Host clipboard.readText truncates at 32,000 Unicode scalar values.
