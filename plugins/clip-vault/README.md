@@ -7,8 +7,8 @@
 - 左键点击顶栏图标打开面板。**历史**和**置顶**支持输入关键词后按回车筛选，点击「清除筛选」恢复全部记录。默认点击一条即可复制。
 - 选择**置顶与管理**，点击条目即可置顶或取消置顶。打开「点击删除单条」可逐条删除。**清空未置顶历史**需要在 5 秒内再次点击确认，保留置顶和短语。使用同名命令时也需执行两次。
 - 在**常用短语**中输入 `公司邮箱 | hello@example.com` 后按回车，复制时只复制邮箱。直接输入正文会取前 18 个字符作为标题。「将当前剪贴板存为短语」会原样保存文本中的竖线和换行。「管理短语」下点击条目即可删除。
-- 从面板、顶栏右键菜单或命令中选择**剪贴板去格式纯文本**，用纯文本覆盖当前剪贴板的富文本格式。换行从 CRLF 转为 LF，保留缩进和末尾空行。该操作读取宿主提供的文本，最多 32,000 个字符，会替换剪贴板中的其他格式。
-- 右键菜单也能快速复制短语、置顶和最近记录。设置里可隐藏顶栏图标、显示历史条数或启用 2 秒的灵动岛复制提示。提示不显示复制内容。
+- 从面板、顶栏右键菜单或命令中选择**剪贴板去格式纯文本**，用纯文本覆盖当前剪贴板的富文本格式。换行从 CRLF 转为 LF，保留缩进和末尾空行。受宿主 32,000 字符（Unicode 码点）读取上限限制，当读取结果达到该上限时会拒绝转换并保持原剪贴板不变，避免长文本被静默截断；转换时会替换剪贴板中的其他格式。
+- 右键菜单也能快速复制短语、置顶和最近记录。设置里可隐藏顶栏图标、显示历史条数或启用 2 秒的灵动岛复制提示。面板关闭时灵动岛提示与悬停展开均不展示已保存的剪贴板内容（仅显示快捷操作与计数）。
 
 ## 应用面板搜索
 
@@ -28,7 +28,7 @@
 
 Clip Vault runs locally on DeskGlaze API 11 with the **clipboard** permission alone. It uses native clipboard change events. It has no network, file or external command permissions.
 
-Click the bar icon to browse, filter and copy clips. Use **Pin & manage** to pin, unpin or delete individual entries. To clear unpinned history, repeat the action within five seconds. Pins and snippets survive a clear. Under **Snippets**, enter `Title | body` or plain text, or save the current clipboard directly. **Convert to plain text** rewrites the clipboard with up to 32,000 characters of text, replacing other formats and converting CRLF to LF.
+Click the bar icon to browse, filter and copy clips. Use **Pin & manage** to pin, unpin or delete individual entries. To clear unpinned history, repeat the action within five seconds. Pins and snippets survive a clear. Under **Snippets**, enter `Title | body` or plain text, or save the current clipboard directly. **Convert to plain text** rewrites the clipboard as plain text (converting CRLF to LF and replacing other formats); if the host read reaches its 32,000 Unicode code-point limit, conversion is aborted so long clipboard text is never truncated. When the panel is closed, the optional island tip and its hover preview show only safe controls and counts without revealing saved entries.
 
 Search with `cb `, `clip ` or `剪贴板 ` followed by an optional keyword. Results show up to six matches, with snippets first, then pins and recent clips. Select a result to copy its saved text. Direct mode accepts two or more characters without a prefix. Search can also be turned off.
 

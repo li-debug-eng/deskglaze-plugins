@@ -3,7 +3,7 @@
 
 const t = (zh, en) => /^zh\b/i.test(desk.lang || 'zh') ? zh : en;
 const ICON = 'E77F', PIN = 'E718', NOTE = 'E70B';
-const MAX_BYTES = 650000, MAX_SNIPPETS = 60, MAX_CHARS = 6000;
+const MAX_BYTES = 650000, MAX_SNIPPETS = 60, MAX_CHARS = 6000, READ_CAP = 32000;
 const TABS = [t('历史', 'History'), t('置顶', 'Pinned'), t('常用短语', 'Snippets')];
 const PLAIN = t('剪贴板去格式纯文本', 'Strip Formatting (Plain Text)');
 const CLEAR = t('清空未置顶历史', 'Clear Unpinned History');
@@ -11,7 +11,7 @@ const FULL = t('空间已满，请先删除一些记录或短语', 'Storage full
 const BUSY = t('剪贴板繁忙，请稍后重试', 'Clipboard busy. Try again later.');
 const disposers = [];
 const activeWatchdogs = new Set();
-let unloaded = false;
+let unloaded = false, panelOpen = false;
 let tab = 0, filter = '', manage = false, deleting = false;
 let notice = '', noticeTimer = null, islandTimer = null, clearTimer = null, clearUntil = 0;
 let actions = Object.create(null);
@@ -45,8 +45,16 @@ function preview(value, n = 44) {
 function possibleSecret(text) {
   return /-----BEGIN [^\r\n]{0,96}PRIVATE KEY-----/i.test(text)
     || /(?:^|[^A-Za-z0-9_])(?:gh[pous]_|github_pat_|sk-(?:proj-|ant-)?|AIza|AKIA|ASIA|xox[bpar]-|glpat-|npm_)/.test(text)
-    || /eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.test(text)
+    || /(?:^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.test(text)
     || /\b(?:authorization\s*:|bearer\s+\S{8,})/i.test(text);
+}
+
+// Host clipboard.readText truncates at 32,000 Unicode scalar values.
+function atReadCap(text) {
+  if (text.length < READ_CAP) return false;
+  let n = 0;
+  for (const _ of text) if (++n >= READ_CAP) return true;
+  return false;
 }
 
 // QuickJS may lack TextEncoder. Count the serialized JSON, including escapes,
@@ -145,6 +153,7 @@ function addSnippet(raw, parseTitle) {
 // A timeout ends the UI operation, not the native call. Only native settlement
 // releases the read/write slot. Coalesce capture separately from user actions.
 let reading = null, writing = null, dirtyClipboard = false, debounceTimer = null;
+let pendingCaptureDiscard = null;
 let lastSelfWriteText = '', lastSelfWriteAt = 0, echoTimer = null;
 const pending = [];
 
@@ -191,13 +200,20 @@ function pump() {
   }
   if (dirtyClipboard && debounceTimer === null && !vault.paused && !reading && (!writing || writing.expired)) {
     dirtyClipboard = false;
-    read({ kind: 'capture' });
+    const job = { kind: 'capture' };
+    if (pendingCaptureDiscard) {
+      job.discard = pendingCaptureDiscard;
+      pendingCaptureDiscard = null;
+    }
+    read(job);
   }
 }
 
 function changed() {
-  if (unloaded || vault.paused) return;
+  if (unloaded) return;
   if (reading && reading.kind === 'copy_plain') reading.stale = true;
+  if (vault.paused) return;
+  pendingCaptureDiscard = null;
   dirtyClipboard = true;
   clearTimeout(debounceTimer);
   debounceTimer = setTimeout(() => {
@@ -217,11 +233,14 @@ function read(job) {
     if (typeof raw !== 'string') return flash(t('无法读取剪贴板', 'Could not read clipboard'));
     if (job.kind === 'capture') {
       if (vault.paused || raw === job.echo || (raw === lastSelfWriteText && nowMs() - lastSelfWriteAt <= 1500)) return;
+      if (job.discard && job.discard.has(limit(raw, MAX_CHARS))) return;
       capture(raw);
     } else if (!raw) {
       flash(t('剪贴板中没有文本', 'No clipboard text'));
     } else if (job.kind === 'save_clip_snippet') {
       addSnippet(raw, false);
+    } else if (atReadCap(raw)) {
+      flash(t('文本达到读取上限，未转换', 'Text reached read limit. Clipboard unchanged.'));
     } else {
       // Replacing all clipboard formats with Unicode text strips HTML and RTF.
       // Do not apply the 6000-character storage cap to this explicit operation.
@@ -267,6 +286,7 @@ function cancelCapture() {
   clearTimeout(debounceTimer);
   debounceTimer = null;
   dirtyClipboard = false;
+  pendingCaptureDiscard = null;
   if (reading && reading.kind === 'capture') reading.cancelled = true;
 }
 
@@ -383,6 +403,12 @@ function itemAction({ item, operation }) {
     const history = vault.history.map(i => i === item ? { ...i, pinned: !i.pinned } : i);
     if (save({ history })) flash(item.pinned ? t('已取消置顶', 'Unpinned') : t('已置顶', 'Pinned'));
   } else if (save({ history: vault.history.filter(i => i !== item) })) {
+    if (reading && reading.kind === 'capture') {
+      (reading.discard || (reading.discard = new Set())).add(item.text);
+    }
+    if (dirtyClipboard || debounceTimer !== null) {
+      (pendingCaptureDiscard || (pendingCaptureDiscard = new Set())).add(item.text);
+    }
     flash(t('已删除记录', 'Clip deleted'));
   }
 }
@@ -408,7 +434,20 @@ function modes() {
   return [t('点击复制', 'Tap to copy'), tab === 2 ? t('管理短语', 'Manage snippets') : t('置顶与管理', 'Pin & manage')];
 }
 
-function drawPanel(pins, confirmation) {
+function drawPanel(pins, confirmation, count) {
+  // Keep saved clip/snippet rows out of desk.panel while closed so island hover
+  // never exposes saved content on screen.
+  if (!panelOpen) {
+    const safe = [
+      { tag: 'row', text: t('去格式纯文本', 'Convert to plain text'), icon: ICON, act: 'copy_plain' },
+      { tag: 'row', text: vault.paused ? t('恢复记录', 'Resume Capture') : t('暂停记录', 'Pause Capture'),
+        icon: vault.paused ? 'E768' : 'E769', act: 'toggle_pause' },
+    ];
+    if (confirmation) safe.push({ tag: 'button', text: confirmation, act: 'clear_history', check: true });
+    safe.push({ tag: 'text', text: notice || count, dim: !notice });
+    desk.panel(safe);
+    return;
+  }
   const snippets = tab === 2;
   const list = snippets ? vault.snippets : tab === 1 ? pins : vault.history;
   const rows = [
@@ -471,7 +510,7 @@ function draw() {
   desk.control({ icon, check: !paused, act: 'toggle_pause', text: paused ? t('已暂停', 'Paused') : count,
     sub: confirmation || notice });
   drawMenu(pins, recent, confirmation);
-  drawPanel(pins, confirmation);
+  drawPanel(pins, confirmation, count);
 }
 
 function act({ act, text = '' }) {
@@ -506,6 +545,7 @@ function act({ act, text = '' }) {
 function unload() {
   if (unloaded) return;
   unloaded = true;
+  panelOpen = false;
   cancelCapture();
   clearTimeout(noticeTimer);
   clearTimeout(echoTimer);
@@ -535,9 +575,14 @@ disposers.push(
   desk.on('clipboard.changed', changed),
   desk.on('act', act),
   desk.on('search', search),
-  desk.on('show', draw),
+  desk.on('show', () => {
+    if (unloaded) return;
+    panelOpen = true;
+    draw();
+  }),
   desk.on('hide', () => {
     if (unloaded) return;
+    panelOpen = false;
     disarmClear();
     filter = '';
     manage = deleting = false;
