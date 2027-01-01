@@ -1,6 +1,6 @@
 # 自动生成，不要手改
-ref=ab6271a9dc625e4ced83315019db16337ecb23b8
-time=1798725459
+ref=d796c9e70c9e558f932b2ae2e98ed87393eaff31
+time=1798794829
 
 [whitesur-icons]
 name=WhiteSur 图标包

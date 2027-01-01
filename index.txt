@@ -1,6 +1,6 @@
 # 自动生成，不要手改
-ref=ab6271a9dc625e4ced83315019db16337ecb23b8
-time=1798725459
+ref=d796c9e70c9e558f932b2ae2e98ed87393eaff31
+time=1798794829
 top=island
 tag=效率
 tag.en=Productivity
@@ -141,6 +141,20 @@ file=capy0.png|be8e8b0b56a7522637cda413d76e8c11ec82b27f5c05fa6e9a1ca453245aee4b|
 file=capy1.png|56a038c417c918b6e19328489f78b5f4f8fef28ad021461c98864324b85e138f|788026
 file=main.js|4aeca1156b908b1d61808da46d5d71e8061060e23b5bf1d9ab621eb301e52ea2|134220
 file=plugin.ini|c5e75b6409632001e4a4bb3b2998d27dbf822be967099b34c7bd9be79a11d552|2082
+
+[clip-vault]
+name=剪贴板与短语
+desc=原生剪贴板历史、置顶收藏与常用短语库，支持应用面板秒搜与隐私暂停，不联网
+name.en=Clip Vault
+desc.en=Native clipboard history, pinned snippets, app search & privacy pause, offline
+author=li-debug-eng
+tag=效率
+version=1.0.0
+api=11
+permissions=clipboard
+file=README.md|969c1a32508f2c34dd946cc1f76ed5a020a8714f909ba2ba77971d9700586fab|5254
+file=main.js|7de38508b25244e3cbe94ecf493a67a99977d2a09de1573a7bc701bf2eea4973|22718
+file=plugin.ini|e763621082b5d593a9f68b4f82536e1afc7f0c45a26036725963c84dc14411df|1927
 
 [countdown]
 name=倒数日
