@@ -35,7 +35,7 @@ function centerPct() {
 let unloaded = false, shown = false, status = '', refreshError = '';
 let lastFocusedWindow = null, selected = null;
 let screens = [], windows = [], bounds = new Map();
-let panelTimer = null, refreshQueued = false, flashTimer = null;
+let panelTimer = null, refreshQueued = false, refreshDirty = false, flashTimer = null;
 let queue = Promise.resolve();
 const history = new Map();
 const activeWatchdogs = new Set();
@@ -347,11 +347,15 @@ function flash(rect, screen) {
   } catch { clearFlash(); }
 }
 
+function sameObserved(saved, observed) {
+  return Array.isArray(saved) ? saved.some(r => sameRect(r, observed)) : sameRect(saved, observed);
+}
+
 // SetWindowPos is asynchronous. A second shortcut can arrive before space
 // has reported the first move. Prefer the request only while that sample is stale.
 function currentRect(win) {
   const observed = bounds.get(win.id), last = history.get(win.id);
-  if (last?.requested && sameRect(last.observed, observed) && Date.now() - last.time < 1200) return last.requested;
+  if (last?.requested && sameObserved(last.observed, observed) && Date.now() - last.time < 1200) return last.requested;
   return observed;
 }
 
@@ -363,7 +367,7 @@ function remember(win, state) {
 
 function isMaximized(win, screen) {
   const last = history.get(win.id), r = bounds.get(win.id);
-  if (last && sameRect(r, last.observed)) return last.maximized;
+  if (last && sameObserved(last.observed, r) && (!r || Date.now() - last.time < 1200)) return last.maximized;
   if (!r || !screen) return false;
   const a = workArea(screen), tolerance = Math.round(10 * screen.scale);
   return r.x <= a.x + tolerance && r.y <= a.y + tolerance &&
@@ -371,13 +375,15 @@ function isMaximized(win, screen) {
 }
 
 async function place(win, rect, screen, action) {
-  const observed = bounds.get(win.id), before = currentRect(win);
+  const preRestore = bounds.get(win.id), before = currentRect(win);
   // API 11 does not expose IsZoomed. Restore before every move, even when
   // the window looks normal, and give its own UI thread time to settle.
   await windowCall('restore', win.id);
   await settle();
+  const preMove = bounds.get(win.id);
   await windowCall('move', win.id, rect);
-  remember(win, { observed, requested: rect, undo: action === 'undo_snap' ? null : before, maximized: false, action });
+  const postMove = bounds.get(win.id);
+  remember(win, { observed: [preRestore, preMove, postMove], requested: rect, undo: action === 'undo_snap' ? null : before, maximized: false, action });
   await windowCall('activate', win.id);
   if (action !== 'layout') flash(rect, screen);
 }
@@ -477,8 +483,8 @@ function saveLayout(text) {
   if (layouts.length >= LIMIT_LAYOUTS) throw new SnapError(t('已存满 6 个布局，请先删除一个', 'Six layouts saved. Delete one first.'));
   const items = [];
   for (const win of visibleWindows()) {
-    const rect = bounds.get(win.id), screen = screenFor(rect);
-    if (!win.exe || !screen || screen.id.length > 256) continue;
+    const rect = currentRect(win), screen = screenFor(rect);
+    if (!win.exe || !rect || !screen || screen.id.length > 256) continue;
     items.push({ exe: win.exe, titleHint: sanitizeLabel(win.title, 56), screenId: screen.id, ...relative(rect, screen) });
     if (items.length === LIMIT_WINDOWS) break;
   }
@@ -736,17 +742,31 @@ function dispatch(act, text, refreshOnly = false) {
 function cancelRefresh() {
   if (panelTimer !== null) clearTimeout(panelTimer);
   panelTimer = null;
+  refreshDirty = false;
 }
 
 function refreshSoon() {
   // A layout can trigger a focus event per window. Keep at most one
-  // automatic refresh waiting behind the mutation queue.
-  if (!shown || panelTimer !== null || refreshQueued) return;
+  // automatic refresh waiting behind the mutation queue, and run one
+  // follow-up refresh if events arrive while a refresh is already active.
+  if (!shown || unloaded) return;
+  if (refreshQueued) {
+    refreshDirty = true;
+    return;
+  }
+  if (panelTimer !== null) return;
   panelTimer = setTimeout(() => {
     panelTimer = null;
     if (!shown || unloaded) return;
     refreshQueued = true;
-    dispatch('refresh', '', true).then(() => { refreshQueued = false; });
+    refreshDirty = false;
+    dispatch('refresh', '', true).then(() => {
+      refreshQueued = false;
+      if (refreshDirty && shown && !unloaded) {
+        refreshDirty = false;
+        refreshSoon();
+      }
+    });
   }, 120);
 }
 
