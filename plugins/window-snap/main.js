@@ -588,7 +588,7 @@ function menu() {
     if (i < 4) items.push({ text: t('恢复 · ', 'Restore · ') + layout.name, act: 'layout_' + id });
   }
   // Leave room for the separator and Settings in the 30-item menu.
-  if (items.length > 28) items.length = 28;
+  while (items.length > 28 || items.at(-1)?.sep) items.pop();
   items.push({ sep: true }, { text: t('插件设置', 'Plugin Settings'), icon: 'E713', open: ':settings' });
   desk.menu(items);
 }
@@ -685,6 +685,7 @@ async function execute(act, arg) {
     if (!arg) throw new SnapError(COMMANDS.get(act) + t(' 尚未配置，请在插件设置中添加', ' is not configured. Add it in Plugin Settings.'));
     act = 'custom';
   }
+  if (act === 'custom' && !customPresets.includes(arg)) return;
   if (act === 'delete' || act === 'layout') {
     if (!layouts.includes(arg)) return;
     if (act === 'delete') {
