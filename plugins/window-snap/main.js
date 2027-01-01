@@ -5,6 +5,7 @@ const t = (zh, en) => ZH ? zh : en;
 const NAME = t('窗口分屏', 'Window Snap');
 const ICON = 'E8A9';
 const CUSTOM_COMMANDS = ['custom_1', 'custom_2', 'custom_3', 'custom_4'];
+const LAYOUT_COMMANDS = ['layout_1', 'layout_2', 'layout_3'];
 const COMMANDS = new Map([
   ['snap_left', t('左半屏', 'Snap Left')],
   ['snap_right', t('右半屏', 'Snap Right')],
@@ -16,9 +17,13 @@ const COMMANDS = new Map([
   ['snap_br', t('右下四分屏', 'Bottom-Right Quarter')],
   ['move_next', t('移至下一块屏', 'Move to Next Screen')],
   ['undo_snap', t('撤销上次分屏', 'Undo Last Snap')],
+  ['pair_side', t('双窗并排', 'Tile Top Two Windows')],
+  ['swap_pair', t('交换双窗位置', 'Swap Top Two Windows')],
   ...CUSTOM_COMMANDS.map((id, i) => [id, t('自定义分屏 ', 'Custom Snap ') + (i + 1)]),
+  ...LAYOUT_COMMANDS.map((id, i) => [id, t('恢复布局 ', 'Restore Layout ') + (i + 1)]),
 ]);
 const LIMIT_LAYOUTS = 6, LIMIT_WINDOWS = 24, LIMIT_CUSTOM = 8;
+const LIMIT_UNDO = 5, LIMIT_RULES = 12;
 const NO_WINDOW = t('没有可操作的窗口', 'No eligible window');
 const NO_SCREEN = t('无法获取屏幕信息', 'Screen information unavailable');
 const UNSUPPORTED = t('窗口管理不可用，请检查权限和版本', 'Check window permissions and API version');
@@ -64,6 +69,13 @@ function registerCustomHints() {
         value: t('左侧:0,0,60,100; 右上:60,0,40,45; 右下:60,45,40,55; 顶部:0,0,100,45',
           'Left:0,0,60,100; Top right:60,0,40,45; Bottom right:60,45,40,55; Top:0,0,100,45') },
       { label: t('清空自定义分屏', 'Clear custom snaps'), value: '' },
+    ]);
+    desk.hints('auto_rules', [
+      { label: t('代码靠左，微信用预设 1', 'Code on the left, WeChat in zone 1'),
+        value: 'Code.exe:snap_left; WeChat.exe:custom_1' },
+      { label: t('浏览器和记事本并排', 'Browser and Notepad side by side'),
+        value: 'msedge.exe:snap_left; notepad.exe:snap_right' },
+      { label: t('关闭自动分屏', 'Disable auto-snap'), value: '' },
     ]);
   } catch {}
 }
@@ -324,6 +336,50 @@ function projected(r, screen) {
   return physical({ x: a.x + clamp(r.rx * a.w, 0, a.w - w), y: a.y + clamp(r.ry * a.h, 0, a.h - h), w, h });
 }
 
+let gridTimer = null;
+function clearGrid() {
+  if (gridTimer === null) return;
+  clearTimeout(gridTimer);
+  gridTimer = null;
+  try { desk.layer('snap_grid', null); } catch {}
+}
+
+function previewGrid() {
+  if (gridTimer !== null) return clearGrid();
+  if (!shown || !customPresets.length) return;
+  const win = target(), screen = screenFor(win && currentRect(win));
+  if (!screen || typeof desk.layer !== 'function') {
+    feedback(screen ? UNSUPPORTED : NO_SCREEN);
+    return panel();
+  }
+  const colors = ['#448AFF', '#00B998', '#955CFF', '#EF7050', '#178DD4', '#D25193', '#CA8B12', '#4C63E6'];
+  const { scale } = screen, draw = [], labels = [];
+  const width = screen.w / scale, height = screen.h / scale;
+  customPresets.forEach((p, i) => {
+    const rect = customRect(p, screen), color = colors[i];
+    const x = (rect.x - screen.x) / scale, y = (rect.y - screen.y) / scale;
+    const w = rect.w / scale, h = rect.h / scale;
+    draw.push(['rect', x, y, w, h, 4, color + '20'].join(' '),
+      ['poly 3', color, x + 2, y + 2, x + w - 2, y + 2, x + w - 2, y + h - 2,
+        x + 2, y + h - 2, x + 2, y + 2].join(' '));
+    // Keep numbers above all fills, including zones with a shared corner.
+    const start = clamp(x + Math.min(20, w / 2), 16, width - 16);
+    let cx = start, cy = clamp(y + Math.min(20, h / 2), 16, height - 16);
+    const step = cy > height / 2 ? -32 : 32;
+    while (labels.some(l => Math.abs(l.cx - cx) < 32 && Math.abs(l.cy - cy) < 32)) {
+      cx += 32;
+      if (cx > x + w - 16) { cx = start; cy += step; }
+    }
+    labels.push({ cx, cy, color });
+  });
+  labels.forEach(({ cx, cy, color }, i) => draw.push(['circle', cx, cy, 14, color].join(' '),
+    ['text', cx - 14, cy - 14, '28 28 17 c #FFFFFF', i + 1].join(' ')));
+  try {
+    desk.layer('snap_grid', { screen: screen.id, x: 0, y: 0, w: width, h: height, hit: false, draw });
+    gridTimer = setTimeout(clearGrid, 2500);
+  } catch { feedback(FAILED); panel(); }
+}
+
 function clearFlash() {
   if (flashTimer !== null) clearTimeout(flashTimer);
   flashTimer = null;
@@ -359,9 +415,16 @@ function currentRect(win) {
   return observed;
 }
 
-function remember(win, state) {
+function remember(win, state, before) {
+  const undo = history.get(win.id)?.undo || [];
+  // Only consume an undo step after the host has accepted the move.
+  if (state.action === 'undo_snap') undo.pop();
+  else if (before) {
+    undo.push(before);
+    if (undo.length > LIMIT_UNDO) undo.shift();
+  }
   history.delete(win.id);
-  history.set(win.id, { id: win.id, exe: win.exe, time: Date.now(), ...state });
+  history.set(win.id, { id: win.id, exe: win.exe, time: Date.now(), undo, ...state });
   if (history.size > 20) history.delete(history.keys().next().value);
 }
 
@@ -374,18 +437,136 @@ function isMaximized(win, screen) {
     r.x + r.w >= a.x + a.w - tolerance && r.y + r.h >= a.y + a.h - Math.round(56 * screen.scale);
 }
 
-async function place(win, rect, screen, action) {
-  const preRestore = bounds.get(win.id), before = currentRect(win);
+async function place(win, rect, screen, action, before = currentRect(win), launch) {
+  const preRestore = bounds.get(win.id);
   // API 11 does not expose IsZoomed. Restore before every move, even when
   // the window looks normal, and give its own UI thread time to settle.
   await windowCall('restore', win.id);
   await settle();
+  if (launch && pendingLaunches.get(launch.exe) !== launch) return;
   const preMove = bounds.get(win.id);
   await windowCall('move', win.id, rect);
   const postMove = bounds.get(win.id);
-  remember(win, { observed: [preRestore, preMove, postMove], requested: rect, undo: action === 'undo_snap' ? null : before, maximized: false, action });
+  remember(win, { observed: [preRestore, preMove, postMove], requested: rect, maximized: false, action }, before);
+  if (launch) return; // Do not steal focus from another app on startup.
   await windowCall('activate', win.id);
   if (action !== 'layout') flash(rect, screen);
+}
+
+function parseAutoRules(text) {
+  const rules = new Map();
+  for (const entry of text.split(/[;；\r\n]+/)) {
+    const parts = entry.split(/[:：]/);
+    if (parts.length !== 2) continue;
+    const [exe, act] = parts.map(s => s.trim().toLowerCase());
+    if (!/^[^\\/:*?"<>|\x00-\x1f]+\.exe$/.test(exe) || rules.has(exe)) continue;
+    if (!GRIDS.has(act) && act !== 'snap_center' && act !== 'snap_max' && !CUSTOM_COMMANDS.includes(act)) continue;
+    rules.set(exe, act);
+    if (rules.size === LIMIT_RULES) break;
+  }
+  return rules;
+}
+
+// app.started / app.closed describe an app's first / last visible window.
+// Their numeric app ID is not a decimal HWND from windows.list().
+const launchedApps = new Set(), pendingLaunches = new Map();
+const eventExe = event => identity(event)?.exe.toLowerCase();
+let autoText = '', autoRules = new Map(), autoOff = [];
+
+async function autoSnap(launch) {
+  const { exe, act, time, moved } = launch;
+  const custom = CUSTOM_COMMANDS.indexOf(act);
+  // A slow RPC or queued layout must not cause an unexpected move much later.
+  const expired = () => pendingLaunches.get(exe) !== launch || Date.now() - time > 2500 ||
+    (custom >= 0 && !customPresets[custom]);
+  if (expired()) return;
+  await readWindows();
+  if (expired()) return;
+  const win = visibleWindows().find(w => w.exe.toLowerCase() === exe);
+  if (!win || moved.has(win.id) || history.get(win.id)?.time >= time) return;
+  const before = currentRect(win), screen = screenFor(before);
+  if (act === 'snap_max') {
+    if (isMaximized(win, screen)) return;
+    const observed = bounds.get(win.id);
+    await windowCall('maximize', win.id);
+    remember(win, { observed, maximized: true }, before);
+    return;
+  }
+  const rect = custom >= 0 ? customRect(customPresets[custom], screen) : preset(act, screen);
+  if (!sameRect(rect, before)) await place(win, rect, screen, 'auto', before, launch);
+}
+
+function onAppStarted(event) {
+  const exe = eventExe(event), act = autoRules.get(exe);
+  if (!act || launchedApps.has(exe) || unloaded) return;
+  launchedApps.add(exe);
+  const launch = { exe, act, time: Date.now(), moved: new Set() };
+  pendingLaunches.set(exe, launch);
+  // One delayed lookup per launch, with no background scanning or retry loop.
+  launch.timer = setTimeout(() => {
+    launch.timer = null;
+    queue = queue.then(async () => {
+      try { await autoSnap(launch); } catch {} // A launch may already have exited.
+      finally { if (pendingLaunches.get(exe) === launch) pendingLaunches.delete(exe); }
+    });
+  }, 450);
+}
+
+function cancelLaunch(exe) {
+  launchedApps.delete(exe);
+  const launch = pendingLaunches.get(exe);
+  if (!launch) return;
+  if (launch.timer !== null) clearTimeout(launch.timer);
+  pendingLaunches.delete(exe);
+}
+
+function stopAutoRules() {
+  for (const off of autoOff) {
+    try { off(); } catch {}
+  }
+  autoOff = [];
+  for (const exe of pendingLaunches.keys()) cancelLaunch(exe);
+  launchedApps.clear();
+  autoRules.clear();
+}
+
+function syncAutoRules() {
+  const text = String(desk.settings?.auto_rules ?? '').trim();
+  if (text === autoText) return;
+  stopAutoRules();
+  autoText = text;
+  autoRules = parseAutoRules(text);
+  if (autoRules.size) autoOff = [desk.on('app.started', onAppStarted),
+    desk.on('app.closed', event => cancelLaunch(eventExe(event)))];
+}
+
+function pairRects(screen) {
+  const [a, b] = customPresets;
+  if (a && b && !a.y && !b.y && a.y2 === 100 && b.y2 === 100) {
+    const [left, right] = a.x < b.x ? [a, b] : [b, a];
+    if (!left.x && right.x2 === 100 && Math.abs(left.x2 - right.x) < 0.0001) {
+      const l = customRect(left, screen), r = customRect(right, screen);
+      // Minimum window sizes can make even complementary percentages overlap.
+      if (l.x + l.w <= r.x) return left === a ? [l, r] : [r, l];
+    }
+  }
+  return [preset('snap_left', screen), preset('snap_right', screen)];
+}
+
+async function runPair(act, screen) {
+  // space groups windows by screen. Use the host's global list for a swap.
+  const candidates = act === 'pair_side'
+    ? visibleWindows().filter(w => screenFor(currentRect(w)) === screen)
+    : windows.filter(w => bounds.has(w.id));
+  const [first, second] = candidates;
+  if (!second) throw new SnapError(act === 'pair_side'
+    ? t('当前屏幕需要两个可见窗口', 'Two visible windows are needed on this screen')
+    : t('需要两个可见窗口', 'Two visible windows are needed'));
+  // Snapshot both rectangles before either restore can change the space sample.
+  const a = currentRect(first), b = currentRect(second);
+  const [toA, toB] = act === 'pair_side' ? pairRects(screen) : [physical(b), physical(a)];
+  await place(second, toB, screenFor(toB), act, b);
+  await place(first, toA, screenFor(toA), act, a);
 }
 
 async function runWindowAction(act, arg) {
@@ -403,6 +584,7 @@ async function runWindowAction(act, arg) {
   if (!win) throw new SnapError(NO_WINDOW);
   const rect = currentRect(win), last = history.get(win.id);
   if (act === 'minimize') {
+    pendingLaunches.get(win.exe.toLowerCase())?.moved.add(win.id);
     await windowCall('minimize', win.id);
     return;
   }
@@ -410,20 +592,21 @@ async function runWindowAction(act, arg) {
     const observed = bounds.get(win.id);
     const maximize = !isMaximized(win, screenFor(rect));
     await windowCall(maximize ? 'maximize' : 'restore', win.id);
-    remember(win, { observed, maximized: maximize, undo: rect });
+    remember(win, { observed, maximized: maximize }, rect);
     await windowCall('activate', win.id);
     return;
   }
   const source = screenFor(rect);
+  if (act === 'pair_side' || act === 'swap_pair') return runPair(act, source);
   if (act === 'custom') return place(win, customRect(arg, source), source, 'custom');
   if (act === 'quick_center') {
     // The logical-to-physical round trip may shift an edge by a pixel.
-    const centered = last?.action === 'snap_center' && last.undo && sameRect(rect, last.requested, Math.ceil(source.scale));
+    const centered = last?.action === 'snap_center' && last.undo.length && sameRect(rect, last.requested, Math.ceil(source.scale));
     act = centered ? 'undo_snap' : 'snap_center';
   }
   if (act === 'undo_snap') {
-    if (!last?.undo) throw new SnapError(t('此窗口暂无可撤销的分屏', 'No snap to undo for this window'));
-    const original = physical(last.undo);
+    if (!last?.undo.length) throw new SnapError(t('此窗口暂无可撤销的分屏', 'No snap to undo for this window'));
+    const original = physical(last.undo.at(-1));
     return place(win, original, screenFor(original), act);
   }
   if (act === 'move_next' || act === 'move_prev' || act === 'move_to') {
@@ -479,8 +662,8 @@ function storeLayouts(next) {
   layouts = next;
 }
 
-function saveLayout(text) {
-  if (layouts.length >= LIMIT_LAYOUTS) throw new SnapError(t('已存满 6 个布局，请先删除一个', 'Six layouts saved. Delete one first.'));
+function saveLayout(text, replace) {
+  if (!replace && layouts.length >= LIMIT_LAYOUTS) throw new SnapError(t('已存满 6 个布局，请先删除一个', 'Six layouts saved. Delete one first.'));
   const items = [];
   for (const win of visibleWindows()) {
     const rect = currentRect(win), screen = screenFor(rect);
@@ -489,6 +672,10 @@ function saveLayout(text) {
     if (items.length === LIMIT_WINDOWS) break;
   }
   if (!items.length) throw new SnapError(t('没有可保存的可见窗口', 'No visible windows to save'));
+  if (replace) {
+    storeLayouts(layouts.map(l => l === replace ? { name: l.name, windows: items } : l));
+    return t('已更新布局 · ', 'Updated layout · ') + replace.name;
+  }
   let name = sanitizeLabel(text, 32);
   if (!name) {
     let n = 1;
@@ -553,8 +740,8 @@ async function restoreLayout(layout) {
   return t('已恢复 ', 'Restored ') + restored + '/' + layout.windows.length + t(' 个窗口', ' windows');
 }
 
-// Keep names, screen IDs and HWNDs out of actions. Reserve custom_1 through custom_4 for shortcuts.
-let sequence = CUSTOM_COMMANDS.length;
+// Keep names, screen IDs and HWNDs out of actions. Reserve the numbered shortcut slots.
+let sequence = Math.max(CUSTOM_COMMANDS.length, LAYOUT_COMMANDS.length);
 let layoutActions = Object.create(null), panelActions = Object.create(null);
 let customActions = Object.create(null);
 let customPresets = [], customInvalid = 0, customOverflow = 0;
@@ -580,7 +767,8 @@ function layoutId(layout) {
 function menu() {
   const item = act => ({ text: COMMANDS.get(act), act });
   const items = [...['snap_left', 'snap_right', 'snap_center', 'snap_max'].map(item), { sep: true },
-    ...['snap_tl', 'snap_tr', 'snap_bl', 'snap_br'].map(item), { sep: true }];
+    ...['snap_tl', 'snap_tr', 'snap_bl', 'snap_br'].map(item), { sep: true },
+    item('pair_side'), item('swap_pair')];
   if (screens.length > 1) items.push(item('move_next'));
   items.push(item('undo_snap'));
   if (customPresets.length) items.push({ sep: true });
@@ -590,6 +778,7 @@ function menu() {
   for (const [i, layout] of layouts.entries()) {
     const id = layoutId(layout);
     layoutActions['layout_' + id] = ['layout', layout];
+    layoutActions['update_' + id] = ['update', layout];
     layoutActions['delete_' + id] = ['delete', layout];
     if (i < 4) items.push({ text: t('恢复 · ', 'Restore · ') + layout.name, act: 'layout_' + id });
   }
@@ -626,7 +815,8 @@ function panel() {
     button('snap_bl', t('↙ 左下', '↙ BL')), button('snap_br', t('↘ 右下', '↘ BR')), line,
     button('snap_center', t('居中', 'Center')), button('snap_max', win && isMaximized(win, source)
       ? t('还原', 'Restore') : t('最大化', 'Maximize')),
-    button('minimize', t('最小化', 'Minimize')), button('undo_snap', t('撤销', 'Undo')));
+    button('minimize', t('最小化', 'Minimize')), button('undo_snap', t('撤销', 'Undo')), line,
+    button('pair_side', COMMANDS.get('pair_side')), button('swap_pair', COMMANDS.get('swap_pair')));
   if (enabled('ultrawide')) {
     items.push(title(t('三等分', 'Thirds')), button('third_left', t('左 ⅓', 'Left ⅓')),
       button('third_center', t('中 ⅓', 'Middle ⅓')), button('third_right', t('右 ⅓', 'Right ⅓')), line,
@@ -644,6 +834,7 @@ function panel() {
       if (customOverflow) skipped.push(customOverflow + t(' 项超额', ' extra'));
       items.push({ tag: 'text', size: 12, text: t('已跳过预设（', 'Skipped presets (') + skipped.join(t('、', ', ')) + t('）', ')') });
     }
+    if (customPresets.length) items.push(line, button('preview_grid', t('预览自定义网格', 'Preview custom grid')));
     items.push(line, { tag: 'button', text: t('在设置中编辑分屏', 'Edit custom snaps in Settings'), open: ':settings' });
   }
   panelActions = Object.create(null);
@@ -665,7 +856,7 @@ function panel() {
   for (const layout of layouts) {
     const id = layoutId(layout);
     items.push({ tag: 'row', icon: ICON, text: layout.name, right: layout.windows.length + t(' 个窗口', ' windows'),
-      act: 'layout_' + id }, button('delete_' + id, t('删除 · ', 'Delete · ') + sanitizeLabel(layout.name, 22)));
+      act: 'layout_' + id }, button('update_' + id, t('更新布局', 'Update layout')), button('delete_' + id, t('删除', 'Delete')));
   }
   const others = windows.filter(w => !sameWindow(w, win)).slice(0, 12);
   if (others.length) items.push(title(t('选择其他窗口', 'Select another window')));
@@ -685,6 +876,12 @@ function feedback(message) {
 }
 
 async function execute(act, arg) {
+  const layoutSlot = LAYOUT_COMMANDS.indexOf(act);
+  if (layoutSlot >= 0) {
+    arg = layouts[layoutSlot];
+    if (!arg) throw new SnapError(COMMANDS.get(act) + t('：此位置尚未保存布局', ': No layout saved in this slot'));
+    act = 'layout';
+  }
   const slot = CUSTOM_COMMANDS.indexOf(act);
   if (slot >= 0) {
     arg = customPresets[slot];
@@ -692,7 +889,7 @@ async function execute(act, arg) {
     act = 'custom';
   }
   if (act === 'custom' && !customPresets.includes(arg)) return;
-  if (act === 'delete' || act === 'layout') {
+  if (act === 'delete' || act === 'layout' || act === 'update') {
     if (!layouts.includes(arg)) return;
     if (act === 'delete') {
       storeLayouts(layouts.filter(l => l !== arg));
@@ -707,6 +904,7 @@ async function execute(act, arg) {
     return;
   }
   if (act === 'save_layout' || act === 'save_auto') return saveLayout(act === 'save_layout' ? arg : '');
+  if (act === 'update') return saveLayout('', arg);
   if (act === 'layout') return restoreLayout(arg);
   return runWindowAction(act, arg);
 }
@@ -715,6 +913,8 @@ async function execute(act, arg) {
 // Resolve opaque tokens now, but re-enumerate HWNDs at execution time.
 function dispatch(act, text, refreshOnly = false) {
   if (unloaded || typeof act !== 'string') return;
+  // Use the panel's current sample immediately. Never show a queued preview after hide.
+  if (act === 'preview_grid') return previewGrid();
   const token = panelActions[act] || layoutActions[act] || customActions[act];
   if (token) [act, text] = token;
   else if (!COMMANDS.has(act) && !GRIDS.has(act) &&
@@ -776,6 +976,14 @@ function onSpace(event) {
   const screen = win && screenFor(currentRect(win));
   const maximized = win && isMaximized(win, screen);
   readScreens(event?.screens, true);
+  // The first bounds can arrive after app.started. Watch subsequent movement
+  // only during the launch delay, so a user's drag always takes precedence.
+  if (pendingLaunches.size) {
+    for (const [id, rect] of bounds) {
+      if (!previous.has(id) || sameRect(previous.get(id), rect)) continue;
+      for (const launch of pendingLaunches.values()) launch.moved.add(id);
+    }
+  }
   if (before.length !== screens.length) { bar(); menu(); }
   if (!shown) return;
   const order = Array.from(previous.keys());
@@ -800,6 +1008,8 @@ function unload() {
   unloaded = true;
   shown = false;
   cancelRefresh();
+  clearGrid();
+  stopAutoRules();
   for (const cancel of activeWatchdogs) cancel();
   clearFlash();
   for (const off of cleanups) {
@@ -813,11 +1023,14 @@ function unload() {
 }
 
 syncCustomPresets();
+syncAutoRules();
 registerCustomHints();
 cleanups.push(desk.on('space', onSpace), desk.on('window', onWindow),
   desk.on('act', event => dispatch(event?.act, event?.text)),
   desk.on('set', () => {
+    clearGrid();
     syncCustomPresets();
+    syncAutoRules();
     if (!enabled('flash') && flashTimer !== null) clearFlash();
     bar();
     menu();
@@ -827,7 +1040,7 @@ cleanups.push(desk.on('space', onSpace), desk.on('window', onWindow),
     shown = true;
     return dispatch('refresh', '', true);
   }),
-  desk.on('hide', () => { shown = false; cancelRefresh(); }),
+  desk.on('hide', () => { shown = false; cancelRefresh(); clearGrid(); }),
   desk.on('unload', unload));
 if (typeof desk.commands?.register === 'function') {
   for (const [id, title] of COMMANDS) cleanups.push(desk.commands.register(id, { title }, () => dispatch(id)));
