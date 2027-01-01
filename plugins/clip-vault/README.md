@@ -46,7 +46,7 @@ DeskGlaze API 11 · v1.1.0 · [English](#english)
 
 从其他应用复制备份前，建议暂停记录。复制后点「从剪贴板导入短语」。插件先校验整份 JSON，再清理控制字符，按标题 80、正文 6,000 个 Unicode 码点截取。相同正文只保留一份。导入会显示实际新增条数，超出剩余容量的条目会跳过。格式错误时整批不导入。
 
-**读取上限**为 32,000 个 Unicode 码点。达到上限或读取期间剪贴板发生变化时，文本变换、含 `{clip}` 的展开和导入都会取消，即使已经暂停记录。大备份仍可完整导出，请按短语分批导入，每批保留上述 JSON 结构且少于 32,000 个码点。
+**读取上限**为 32,000 个 Unicode 码点。达到上限或读取期间剪贴板发生变化时，文本变换、含 `{clip}` 的展开和导入都会取消，即使已经暂停记录。为避免导出后无法再通过剪贴板导入，若短语 JSON 序列化后达到 32,000 个码点，导出会直接取消并保持剪贴板不变，需先精简部分短语再导出。
 
 ## 权限与存储
 
@@ -99,7 +99,7 @@ Use **Export snippets JSON** in **Manage snippets** and paste the backup somewhe
 
 Pause capture before copying a backup from another app, then choose **Import snippets from clipboard**. An invalid document is rejected as a whole. Import cleans control characters, limits titles to 80 and bodies to 6,000 Unicode code points, skips duplicate bodies and items that exceed capacity, and reports the number added.
 
-DeskGlaze reads at most 32,000 Unicode code points. Text tools, `{clip}` expansion and imports stop at that limit or if the clipboard changes during a read, even while paused. Large backups export in full. Split them between snippets for import, keeping the version and array in every batch and each batch below 32,000 code points.
+DeskGlaze reads at most 32,000 Unicode code points. Text tools, `{clip}` expansion and imports stop at that limit or if the clipboard changes during a read, even while paused. To avoid producing a backup that cannot be imported back via the clipboard, export is canceled without modifying the clipboard if the serialized JSON reaches 32,000 code points; trim snippets before exporting.
 
 ### Permissions and limits
 

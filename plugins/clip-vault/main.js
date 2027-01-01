@@ -242,8 +242,12 @@ function expand(template, clip) {
   const date = [now.getFullYear(), pad(now.getMonth() + 1), pad(now.getDate())].join('-');
   const time = [now.getHours(), now.getMinutes(), now.getSeconds()].map(pad).join(':');
   const values = { date, time, datetime: date + ' ' + time.slice(0, 5), clip };
-  const slots = template.split('{clip}').length - 1;
-  if (slots * clip.length > MAX_OUTPUT_UNITS) return flash(t('展开后的短语过长', 'Expanded snippet is too long'));
+  let total = template.length;
+  template.replace(/\{(date|time|datetime|clip)\}/g, (match, key) => {
+    total += values[key].length - match.length;
+    return match;
+  });
+  if (total > MAX_OUTPUT_UNITS) return flash(t('展开后的短语过长', 'Expanded snippet is too long'));
   // A single pass keeps placeholders and replacement characters in the clip literal.
   return template.replace(/\{(date|time|datetime|clip)\}/g, (_, key) => values[key]);
 }
@@ -251,7 +255,8 @@ function expand(template, clip) {
 function copyItem(item) {
   if (!item.title) return enqueue('copy', item.text);
   if (item.text.includes('{clip}')) return enqueue('expand', item.text);
-  enqueue('copy', expand(item.text, ''));
+  const text = expand(item.text, '');
+  if (text !== undefined) enqueue('copy', text);
 }
 
 function formatJson(raw) {
@@ -273,13 +278,31 @@ function formatJson(raw) {
   return out;
 }
 
+function trimUrl(url) {
+  let value = url;
+  while (value.length) {
+    const last = value[value.length - 1];
+    if (/[.,;:!?]/.test(last)) {
+      value = value.slice(0, -1);
+      continue;
+    }
+    const open = last === ')' ? '(' : last === ']' ? '[' : last === '}' ? '{' : '';
+    if (open && value.split(last).length > value.split(open).length) {
+      value = value.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+  return value;
+}
+
 function extractLinks(raw) {
   const found = new Set();
   const pattern = /(?:https?:\/\/|www\.)[^\s<>"'，。；！？、（）【】“”‘’]+|(?:^|[^\w.%+-])([\w.%+-]+@(?:[\w-]+\.)+[a-z]{2,}\b)/gi;
   let match;
   while ((match = pattern.exec(raw))) {
-    const value = match[1] || match[0].replace(/[.,;:!?\]}]+$/, '');
-    found.add(value.endsWith(')') && !value.includes('(') ? value.slice(0, -1) : value);
+    const value = match[1] || trimUrl(match[0]);
+    if (value) found.add(value);
   }
   if (!found.size) return flash(t('未找到链接或邮箱', 'No URLs or emails found'));
   return Array.from(found).join('\n');
@@ -895,9 +918,10 @@ function act({ act, text = '' }) {
     case 'export_snippets': {
       if (!panelOpen || tab !== 2 || !manage || editing) return;
       const json = JSON.stringify({ version: 1, snippets: vault.snippets });
-      return enqueue('copy', json, atReadCap(json)
-        ? t('已导出，导入时请分批（每批少于 32000 字符）', 'Exported. Import in batches under 32,000 characters.')
-        : t('短语 JSON 已复制', 'Snippets JSON copied'));
+      if (atReadCap(json)) {
+        return flash(t('备份达到 32000 字符读取上限，无法导入，已取消导出', 'Backup reaches the 32,000-character import limit. Export canceled.'));
+      }
+      return enqueue('copy', json, t('短语 JSON 已复制', 'Snippets JSON copied'));
     }
     case 'import_snippets':
       if (panelOpen && tab === 2 && manage && !editing) return enqueue(act);
