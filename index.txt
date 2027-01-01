@@ -1,6 +1,6 @@
 # 自动生成，不要手改
-ref=532c2f7561bad00c4f154757171408cb142ce29e
-time=1798804105
+ref=22aae1a3383043ceb1acc80f5437b71b5f59a6e9
+time=1798804133
 top=island
 tag=效率
 tag.en=Productivity
@@ -184,20 +184,20 @@ file=plugin.ini|6ca7c532ae368b1928032bde837a2d08080533dec90d5d574386132734b822a7
 
 [dev-search]
 name=开发搜索
-desc=应用面板搜算式、时间戳、端口查杀、编解码、颜色、UUID 与 IP，不联网
+desc=离线查端口和网速，解析 JWT、Cron、JSON，计算摘要与换算单位
 name.en=Dev Search
-desc.en=Apps search: math, timestamps, port lookup/kill, Base64, color, UUID & IP
+desc.en=Offline dev tools for ports, network speed, JWT, cron, JSON, hashes and units
 author=li-debug-eng
 tag=开发
-version=1.1.0
-api=4
+version=1.2.0
+api=11
 permissions=run
 icon=icon.png|d3a75a902986963c0ec20627da441ab60b792ea459062ae5bb66805d6c07fc07|8955
 preview=preview.png|4ffbfa4a398848d656f2118548c588a9263c4ad38b88529a53eb887cf2cc24e8|77814
-file=README.md|aed44c96a21f8055306b76ab7dde2c0ccc11374b295518b37170d1a690d44845|1825
-file=dev.ps1|ce75e5e22300d8707c30911c678544dde0b02a23cc7330f67050beec1b8a44b9|29424
-file=main.js|19ee9f457dc2fdb175bcb914cbdfcefcb413b7d250a2bc2757f129849891c889|40938
-file=plugin.ini|e4320ac2f30796847e2fee006fbfce97311d294c83f5793eed07343f6ef6dff6|783
+file=README.md|ac0cb19e35bda337b9af2fe7cc440d148837494d263f4fa875491415be625861|8791
+file=dev.ps1|1def72ccde7d729c16884565175a9ffa1b843ca30894e8841da0c81161476827|31111
+file=main.js|fcf47bb65d517274ab4ea715a08f6d01f4e041d3f596c672d91571a3ebf97f69|67429
+file=plugin.ini|fbc9019aef50036ebe9f5f7c8dcecc975dd1365c98efdd0f38837f4ee683bbfc|1254
 
 [disk]
 name=磁盘空间
