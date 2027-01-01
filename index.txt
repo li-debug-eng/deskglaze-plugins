@@ -1,6 +1,6 @@
 # 自动生成，不要手改
-ref=c4e85cb3b680189b520c8572e8652d9034ceff41
-time=1798794867
+ref=532c2f7561bad00c4f154757171408cb142ce29e
+time=1798804105
 top=island
 tag=效率
 tag.en=Productivity
@@ -97,20 +97,20 @@ file=plugin.ini|fa522788db3230ea8de36560406521a3d00eccc40df0ed30bee096c8d94477c3
 
 [caffeine]
 name=防息屏
-desc=定时防息屏与防休眠，支持灵动岛提醒与电源计划快切，不联网
+desc=定时或按全屏、应用和日程防息屏，支持低电量保护与电源计划切换
 name.en=Keep Awake
-desc.en=Prevent sleep with timers, Dynamic Island badge and power plans, offline
+desc.en=Keep awake with timers, apps or schedules. Switch power plans on AC or battery.
 author=li-debug-eng
 tag=系统
-version=1.1.0
-api=4
-permissions=run
+version=1.2.0
+api=11
+permissions=run,window
 icon=icon.png|280ba202aaa423408e02d66056c767d6279ce17dd3c2276a532c55947a14a865|6802
 preview=preview.png|843b99e60f73407991d6c8ce38cd0b46a876720cf1a0115e214fe9819def7b43|84113
-file=README.md|fb3b72cb603ce6fa714974dba3e314b3698f8a5104d08bc3ee9ce363c0987d67|1373
+file=README.md|83327761adb6b87542215a0df059befb3a7aa70cee38b41987851e858b460b48|6556
 file=caff.ps1|3cc92f5dc5d8cb2e57adc232e46502e5ca8d47790739bc14a6fb14f4b5aafcce|5471
-file=main.js|a0816e6a1f514e1540d75f3ec184decc973aea01c6f8d32f384b6441e4c5e615|20747
-file=plugin.ini|3113a93ee666e21a7060b56aa3b855febe32452994202e9346d59baa8ecbe3ab|1048
+file=main.js|9a600bab4cf5d8ef706f40beec35ac48c9628a0ab57cc1067dc9ab915648a708|31553
+file=plugin.ini|85458fbd4528c9936a24e5a2e886d0437d675f0aec252b81ec5eaf86c8f13005|2894
 
 [calendar]
 name=农历日历
@@ -617,14 +617,14 @@ name.en=Volume Mixer
 desc.en=Native low-latency per-app volume mixer and output switcher, offline
 author=li-debug-eng
 tag=系统
-version=2.0.0
+version=2.1.0
 api=11
-permissions=audio
+permissions=audio,devices
 icon=icon.png|709d43c9b3944d1111afa3fc25924dc832985e1c923a2f617fd48087e6215b83|7281
 preview=preview.png|e6fe2d1ca898a73e39914ef174f83540041ad4026ec8b28f18273836d39ee888|78261
-file=README.md|7484f29dccb65e451af08dc4734c20c314a94304fa7b38ef2109ec5c7007cab5|2932
-file=main.js|6a0a4a4b89faf94fb0dfeedfa2346bed382660ee9032affbb776f255edfb3ad8|97730
-file=plugin.ini|2cb72e7809b409ab2fe916ef79ffcab76809986f24bc49088621daf3021b4ab0|1791
+file=README.md|5200590dd1e71b0a232b0a3d1541682f2e639b7391d73917a95f8e737e9e3143|5633
+file=main.js|7af39ece0af87e21e1022aaee98bfe08cc65f72d49df7b145209f1181bc8c274|115265
+file=plugin.ini|ef18228e6d5660d1b051afa3d4ee9d1f62e8a910867f11c0726750d2a20df5e1|2410
 
 [wallpaper]
 name=每日壁纸
