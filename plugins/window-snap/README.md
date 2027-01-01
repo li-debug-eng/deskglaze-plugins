@@ -13,7 +13,18 @@
 
 ## 自定义分屏
 
-在「插件设置」中编辑「自定义分屏」，或从面板点「在设置中编辑分屏」。点击输入框的建议可一键替换整组预设，包括默认 70/30 与居中、编程三区、带鱼屏 25/50/25、非对称 60/40 与顶部横条。选择「清空自定义分屏」或留空即可隐藏该区域。
+### 可视化编辑分屏
+
+在面板的「自定义分屏」下点「可视化编辑分屏」，或调用 `edit_custom_grid`。没有预设时也能打开。编辑器显示目标窗口所在屏幕的可用区域，拖动标题栏空白处可以移动编辑器。收起顶栏面板后仍能继续编辑。
+
+1. 在空白处按住左键拖出一个区域，或点「+ 添加」。每个区域的宽、高至少为 5%，最多 8 个区域。也可以连续点「模板」，依次试用 70/30 加居中 80%、编程三区、带鱼屏 25/50/25 和非对称 60/40 加顶部横条。每次切换都会替换当前草稿。
+2. 拖动区域内部移动它，拖动四角或四边中点的圆形手柄调整大小。区域重叠时，点画布下的编号即可选中被遮挡的区域。点「删除」可移除选中项，「清空」可移除全部区域。
+3. 点「吸附 5%」切换到 1% 微调，再点切回。靠近屏幕边缘、中线、三等分线或其他区域边缘约 2% 时会自动对齐并显示参考线。松开鼠标后参考线消失。
+4. 点「保存」将整组区域写回插件设置，面板、右键菜单和前四个快捷键立即生效。新区域按编号命名。编辑器保存时会将名称中的中英文分隔符替换为空格，必要时缩短名称以满足 300 字符限制。点「取消」、右上角 ✕ 或再次调用命令会放弃草稿。
+
+### 在设置中编辑分屏
+
+要改名、排序或输入精确数值，点面板里的「在设置中编辑分屏」。输入框的建议也提供上述四套模板。选「清空自定义分屏」或留空即可移除预设，面板仍保留编辑入口。
 
 每项写成 `名称:左,上,宽,高`，用分号分隔。例如：
 
@@ -73,6 +84,7 @@ Assign shortcuts in the plugin details in DeskGlaze. No key combinations are res
 | `custom_2` | 自定义分屏 2 | Custom Snap 2 |
 | `custom_3` | 自定义分屏 3 | Custom Snap 3 |
 | `custom_4` | 自定义分屏 4 | Custom Snap 4 |
+| `edit_custom_grid` | 可视化编辑分屏 | Visual Split Editor |
 | `layout_1` | 恢复布局 1 | Restore Layout 1 |
 | `layout_2` | 恢复布局 2 | Restore Layout 2 |
 | `layout_3` | 恢复布局 3 | Restore Layout 3 |
@@ -84,7 +96,7 @@ Assign shortcuts in the plugin details in DeskGlaze. No key combinations are res
 | `manage` | 枚举、激活、移动、最大化、还原与最小化窗口 | List, activate, move, maximize, restore and minimize windows |
 | `layout` | 读取屏幕、缩放比例与可见窗口边界 | Read screens, scaling and visible window bounds |
 | `window` | 获取前台应用和标题，启用规则时监听应用启动和关闭 | Track the foreground app and title, plus app launches and closures when rules are enabled |
-| `layer` | 接收桌面布局事件，显示鼠标可穿透的高亮与网格预览 | Receive desktop layout events and show click-through highlights and grid previews |
+| `layer` | 接收桌面布局事件，显示交互式分屏编辑器、鼠标可穿透的高亮与网格预览 | Receive desktop layout events, run the interactive split editor and show click-through highlights and grid previews |
 
 无需 `run` 或 `net`。面板关闭时不轮询。自动分屏规则保存在本机设置中。仅在保存或更新布局时将布局名、应用可执行文件名、标题片段（可能包含文档名）、屏幕标识和相对位置与大小写入本机插件存储。
 
@@ -106,7 +118,18 @@ API 11 supplies no maximized flag, so Window Snap estimates it from window bound
 
 ## Custom snaps
 
-Open **Plugin Settings** or click **Edit custom snaps in Settings** in the panel. Click a suggestion under **Custom snaps** to replace the entire list with the default 70/30 split and center, three coding zones, ultrawide 25/50/25, or an asymmetric 60/40 split with a top strip. Choose **Clear custom snaps** or leave the field empty to hide the section.
+### Visual Split Editor
+
+Choose **Custom snaps → Visual split editor** in the panel or run `edit_custom_grid`, even with no presets. The canvas matches the work area of the target window’s screen. Drag the empty part of the title bar to move the editor. You can keep editing after the top bar panel closes.
+
+1. Drag across empty space with the left mouse button or click **+ Add**. Each zone must be at least 5% wide and 5% high. You can have up to eight zones. **Template** cycles through 70/30 with an 80% center, three coding zones, ultrawide 25/50/25 and an asymmetric 60/40 split with a top strip. Each click replaces the draft.
+2. Drag inside a zone to move it. Drag any of its eight handles to resize it. Use the numbers below the canvas to select overlapping zones. **Delete** removes the selection and **Clear** removes all zones.
+3. Click **Snap 5%** to switch to 1% increments and click again to switch back. Edges within about 2% of the screen edges, center, thirds or other zone edges snap into alignment. Guides appear while dragging and disappear on release.
+4. **Save** replaces the custom presets in Plugin Settings. The panel, right-click menu and first four custom shortcuts update immediately. The editor numbers new zones, replaces separators in names with spaces and shortens names when needed to fit the 300-character limit. **Cancel**, **✕** or running the command again discards the draft.
+
+### Edit custom snaps in Settings
+
+Click **Edit custom snaps in Settings** in the panel to rename or reorder zones or enter precise values. The field offers the same four templates. Choose **Clear custom snaps** or leave it empty to remove presets. The editor remains available.
 
 Enter each preset as `Name:x,y,width,height` and separate presets with semicolons.
 
