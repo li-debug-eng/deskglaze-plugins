@@ -23,6 +23,7 @@ const disposers = [];
 const activeWatchdogs = new Set();
 let unloaded = false, panelOpen = false;
 let tab = 0, filter = '', manage = false, deleting = false;
+let scrollOffset = 0;
 let editing = null, tagFilter = '', foregroundExe = '';
 let notice = '', noticeTimer = null, islandTimer = null, clearTimer = null, clearUntil = 0;
 let actions = Object.create(null);
@@ -114,6 +115,11 @@ function maxHistory() {
   return count === 50 || count === 80 ? count : 30;
 }
 
+function visibleLimit() {
+  const count = Number(desk.settings.visible_history || 5);
+  return Number.isFinite(count) ? Math.max(3, Math.min(20, Math.trunc(count))) : 5;
+}
+
 // Only evict from a candidate snapshot. A rejected insertion or failed write
 // must not silently remove old clips or any protected item.
 function save(changes, inserted) {
@@ -189,6 +195,7 @@ function saveSnippet(raw, parseTitle, target = null) {
   const snippets = target ? vault.snippets.map(i => i === target ? item : i) : [item, ...vault.snippets];
   if (save({ snippets })) {
     editing = null;
+    if (!target || tagFilter) scrollOffset = 0;
     tagFilter = '';
     flash(target ? t('已更新短语', 'Snippet updated') : t('已保存短语', 'Snippet saved'));
   }
@@ -223,6 +230,7 @@ function importSnippets(raw) {
   }
   const count = snippets.length - vault.snippets.length;
   if (count && !save({ snippets })) return;
+  if (tagFilter) scrollOffset = 0;
   tagFilter = '';
   flash(t('已导入 ' + count + ' 条短语', 'Imported ' + count + ' snippets') +
     (full ? t('，部分超出容量', ' (capacity reached)') : ''));
@@ -494,8 +502,133 @@ function clearHistory() {
   draw();
 }
 
-function matches(item, key) {
-  return !key || item.text.toLowerCase().includes(key) || (!!item.title && item.title.toLowerCase().includes(key));
+function fuzzyEnabled() {
+  return desk.settings.fuzzy_search !== '0';
+}
+
+const separator = /[^\p{L}\p{N}]/u;
+const wordStart = (source, i) => {
+  if (i === 0) return true;
+  const prev = source[i - 1];
+  if (prev >= 'a' && prev <= 'z') return source[i] >= 'A' && source[i] <= 'Z';
+  return separator.test(prev);
+};
+
+function exactScore(source, lower, key) {
+  const i = lower.indexOf(key);
+  return i < 0 ? 0 : i === 0 ? 320 : wordStart(source, i) ? 310 : 300;
+}
+
+// After repeated wide misses, track the latest start of each query prefix.
+// Update longest prefixes first so a character can only be used once.
+function compactStart(lower, from, chars, maxSpan) {
+  const steps = new Map(), n = chars.length;
+  for (let j = n - 1; j >= 0; j--) {
+    if (!steps.has(chars[j])) steps.set(chars[j], []);
+    steps.get(chars[j]).push(j);
+  }
+  const distinctNeighbors = chars.every((ch, j) => !j || ch !== chars[j - 1]);
+  const starts = new Int32Array(n + 1).fill(-1);
+  for (let i = from; i < lower.length; i++) {
+    if (distinctNeighbors && lower[i] !== chars[n - 1] && lower[i] === lower[i + 1]) continue;
+    const indexes = steps.get(lower[i]);
+    if (!indexes) continue;
+    starts[0] = i;
+    const first = indexes[indexes.length - 1], last = indexes[0];
+    if (first === last) {
+      starts[first + 1] = starts[first];
+    } else if (last - first + 1 === indexes.length) {
+      starts.copyWithin(first + 1, first, last + 1);
+    } else {
+      for (let k = 0; k < indexes.length; k++) {
+        const j = indexes[k];
+        starts[j + 1] = starts[j];
+      }
+    }
+    if (starts[n] >= 0 && i - starts[n] < maxSpan) return starts[n];
+  }
+  return lower.length;
+}
+
+function subsequenceScore(source, lower, chars) {
+  const n = chars.length, maxSpan = Math.max(n * 4, 24);
+  if (n < 2 || lower.length < n || !lower.includes(chars[0]) || !lower.includes(chars[n - 1])) return 0;
+  // Use native string offsets unless a surrogate pair makes them differ from code points.
+  if (/[\ud800-\udbff]/.test(lower)) {
+    lower = Array.from(lower);
+    source = Array.from(source);
+  }
+  let best = 0, from = 0, hits = 0, misses = 0;
+  while (from < lower.length) {
+    if (misses === 3) {
+      from = compactStart(lower, from, chars, maxSpan);
+      misses = 0;
+    }
+    // Find the earliest end, then walk back to the latest possible start.
+    // Advancing past that start also finds overlapping, tighter alignments.
+    const first = lower.indexOf(chars[0], from);
+    if (first < 0) break;
+    let end = first + 1;
+    for (let j = 1; j < n; j++) {
+      const i = lower.indexOf(chars[j], end);
+      if (i < 0) return best;
+      end = i + 1;
+    }
+    // No earlier start can fit even this first end within the span limit.
+    if (end - first > maxSpan) {
+      from = end - maxSpan;
+      misses++;
+      continue;
+    }
+    let start = end, adjacent = 0, boundaries = 0;
+    for (let j = n - 1; j >= 0; j--) {
+      const i = lower.lastIndexOf(chars[j], start - 1);
+      if (j < n - 1 && i + 1 === start) adjacent++;
+      if (wordStart(source, i)) boundaries++;
+      start = i;
+    }
+    from = start + 1;
+    const span = end - start;
+    const score = 100 + 40 * n / span + 20 * adjacent / (n - 1) + 20 * boundaries / n;
+    best = Math.max(best, score);
+    // Bound ranking work on highly repetitive clips.
+    if (++hits === 8) break;
+  }
+  return best;
+}
+
+function prepareQuery(rawQuery) {
+  const key = limit(rawQuery.trim().toLowerCase(), 64).trimEnd();
+  const fuzzy = fuzzyEnabled();
+  const terms = fuzzy ? key.split(/\s+/, 8) : [];
+  return { key, fuzzy, terms, chars: terms.length === 1 ? Array.from(key) : [] };
+}
+
+function matchScore(item, rawQuery) {
+  const { key, fuzzy, terms, chars } = typeof rawQuery === 'string' ? prepareQuery(rawQuery) : rawQuery;
+  if (!key) return 1;
+  // Saved titles and bodies are already limited to 80 and 6,000 code points.
+  const title = (item.title || '').toLowerCase(), text = item.text.toLowerCase();
+  if (!fuzzy) return title.includes(key) || text.includes(key) ? 1 : 0;
+  const exactTitle = title && exactScore(item.title, title, key);
+  const exactText = exactScore(item.text, text, key);
+  if (exactTitle || exactText) return Math.max(exactTitle ? exactTitle + 5 : 0, exactText);
+
+  if (terms.length > 1) {
+    if (terms.every(term => title.includes(term))) return 205;
+    return terms.every(term => title.includes(term) || text.includes(term)) ? 200 : 0;
+  }
+  const titleScore = title && subsequenceScore(item.title, title, chars);
+  return Math.max(titleScore ? titleScore + 5 : 0, subsequenceScore(item.text, text, chars));
+}
+
+function rankedItems(items, key) {
+  if (!key) return items;
+  const query = prepareQuery(key);
+  return items.map((item, order) => ({ item, order, score: matchScore(item, query) }))
+    .filter(hit => hit.score > 0)
+    .sort((a, b) => b.score - a.score || a.order - b.order)
+    .map(hit => hit.item);
 }
 
 const tagCache = new WeakMap();
@@ -533,35 +666,30 @@ function search({ q }) {
   let key;
   if (mode === 'direct') {
     key = q.trim();
-    if (Array.from(key).length < 2) return [];
+    if (key.length < 3 && Array.from(key).length < 2) return [];
   } else if (mode === 'prefix') {
     const prefix = /^(?:cb|clip|剪贴板)\s+/i.exec(q);
     if (!prefix) return [];
     key = q.slice(prefix[0].length).trim();
   } else return [];
 
-  key = key.toLowerCase();
   const tag = /^(#[\p{L}\p{N}_-]+)(?:\s+|$)/u.exec(key);
-  if (tag) key = key.slice(tag[0].length);
-  const results = [];
-  const groups = [
-    [TABS[2], vault.snippets],
-    [TABS[1], vault.history.filter(i => i.pinned)],
-    [TABS[0], vault.history.filter(i => !i.pinned)],
-  ];
-  for (const [sub, items] of groups) {
-    for (const item of items) {
-      if (tag && (!item.title || !tagsFor(item).has(tag[1]))) continue;
-      if (!matches(item, key)) continue;
-      const label = item.title && !item.text.startsWith(item.title) ? item.title + ' · ' + item.text : item.text;
-      // Search itself must never read the clipboard. Expand only on selection.
-      const action = item.title && /\{(?:date|time|datetime|clip)\}/.test(item.text)
-        ? { act: token(item, 'copy', searchActions) } : { copy: item.text };
-      results.push({ text: preview(label), sub, icon: icon(item), ...action });
-      if (results.length === 6) return results;
-    }
+  let candidates;
+  if (tag) {
+    const name = tag[1].toLowerCase();
+    key = key.slice(tag[0].length);
+    candidates = vault.snippets.filter(item => tagsFor(item).has(name));
+  } else {
+    candidates = vault.snippets.concat(vault.history.filter(i => i.pinned), vault.history.filter(i => !i.pinned));
   }
-  return results;
+  return rankedItems(candidates, key).slice(0, 6).map(item => {
+    const sub = TABS[item.title ? 2 : item.pinned ? 1 : 0];
+    const label = item.title && !item.text.startsWith(item.title) ? item.title + ' · ' + item.text : item.text;
+    // Search itself must never read the clipboard. Expand only on selection.
+    const action = item.title && /\{(?:date|time|datetime|clip)\}/.test(item.text)
+      ? { act: token(item, 'copy', searchActions) } : { copy: item.text };
+    return { text: preview(label), sub, icon: icon(item), ...action };
+  });
 }
 
 // Tokens contain no user text or array indices. A redraw can keep a token for
@@ -645,7 +773,10 @@ function snippetControls(rows) {
     rows.push({ tag: 'button', text: t('将当前剪贴板存为短语', 'Save clipboard as snippet'), act: 'save_clip_snippet' });
   }
   const options = quickTags();
-  if (!options.includes(tagFilter)) tagFilter = '';
+  if (tagFilter && !options.includes(tagFilter)) {
+    tagFilter = '';
+    scrollOffset = 0;
+  }
   if (options.length > 1) rows.push({ tag: 'select', options, value: tagFilter || ALL_TAGS, act: 'tag_filter' });
 }
 
@@ -692,23 +823,37 @@ function drawPanel(pins, confirmation, count) {
     rows.push({ tag: 'button', text: confirmation || CLEAR, act: 'clear_history', check: !!confirmation });
   }
 
-  const key = snippets ? '' : filter.toLowerCase();
-  const items = list.filter(item => snippets ? !tagFilter || tagsFor(item).has(tagFilter) : matches(item, key));
-  rows.push({ tag: 'title', text: TABS[tab], right: String(items.length) });
+  const items = snippets ? list.filter(item => !tagFilter || tagsFor(item).has(tagFilter)) : rankedItems(list, filter);
+  const visible = visibleLimit();
+  const maxOffset = Math.max(0, items.length - visible);
+  scrollOffset = Math.max(0, Math.min(maxOffset, scrollOffset));
+  const shownItems = items.slice(scrollOffset, scrollOffset + visible);
+  const range = maxOffset ? `${scrollOffset + 1}–${scrollOffset + shownItems.length} / ${items.length}` : String(items.length);
+  rows.push({ tag: 'title', text: TABS[tab], right: range });
   if (!items.length) {
-    const empty = key ? t('没有匹配的记录', 'No matching clips')
+    const empty = !snippets && filter ? t('没有匹配的记录', 'No matching clips')
       : [t('复制文本后会出现在这里', 'Copy some text to get started.'),
          t('在历史中选择「置顶与管理」以置顶', 'Pin a clip in History using Pin & manage.'),
          t('在上方输入短语或从剪贴板保存', 'Type a snippet above or save the clipboard.')][tab];
     rows.push({ tag: 'text', text: empty, dim: true });
   }
-  for (const item of items) {
+  for (const item of shownItems) {
     const op = !manage ? 'copy' : snippets ? 'edit' : deleting ? 'delete' : 'pin';
     const right = op === 'delete' ? t('删除', 'Delete')
       : op === 'edit' ? t('编辑', 'Edit')
       : op === 'pin' ? (item.pinned ? t('取消置顶', 'Unpin') : t('置顶', 'Pin')) : '';
     rows.push({ tag: 'row', text: preview(item.title || item.text, 36), icon: icon(item),
       sub: snippets ? preview(item.text) : '', right, act: token(item, op) });
+  }
+  if (maxOffset) {
+    rows.push(
+      { tag: 'slider', text: t('滚动查看', 'Scroll'), min: 0, max: maxOffset, step: 1, value: scrollOffset,
+        right: range, act: 'scroll_list' },
+      { tag: 'columns', items: [
+        [{ tag: 'button', text: t('上一页', 'Prev'), act: 'page_prev' }],
+        [{ tag: 'button', text: t('下一页', 'Next'), act: 'page_next' }],
+      ] },
+    );
   }
   desk.panel(rows);
 }
@@ -760,10 +905,12 @@ function act({ act, text = '' }) {
     case 'tag_filter':
       if (tab !== 2 || !quickTags().includes(text)) return;
       tagFilter = text === ALL_TAGS ? '' : text;
+      scrollOffset = 0;
       break;
     case 'tab':
       if (!TABS.includes(text)) return;
       tab = TABS.indexOf(text);
+      scrollOffset = 0;
       deleting = manage = false;
       editing = null;
       filter = tagFilter = '';
@@ -775,8 +922,18 @@ function act({ act, text = '' }) {
       deleting = false;
       break;
     case 'delete_mode': deleting = manage && text === '1'; break;
-    case 'filter': filter = text.trim(); break;
-    case 'clear_filter': filter = ''; break;
+    case 'filter':
+    case 'clear_filter':
+      filter = act === 'filter' ? text.trim() : '';
+      scrollOffset = 0;
+      break;
+    case 'scroll_list':
+    case 'page_prev':
+    case 'page_next':
+      if (!panelOpen) return;
+      if (act === 'scroll_list') scrollOffset = Math.max(0, parseInt(text, 10) || 0);
+      else scrollOffset += act === 'page_prev' ? -visibleLimit() : visibleLimit();
+      break;
     default: return;
   }
   disarmClear();
@@ -787,6 +944,7 @@ function unload() {
   if (unloaded) return;
   unloaded = true;
   panelOpen = false;
+  scrollOffset = 0;
   cancelCapture();
   clearTimeout(noticeTimer);
   clearTimeout(echoTimer);
@@ -804,6 +962,7 @@ function unload() {
   disposers.length = 0;
 }
 
+let configuredLimit = maxHistory();
 restore();
 for (const [id, title] of [
   ['toggle_pause', t('暂停/恢复记录', 'Pause / Resume Capture')],
@@ -828,6 +987,7 @@ disposers.push(
   desk.on('hide', () => {
     if (unloaded) return;
     panelOpen = false;
+    scrollOffset = 0;
     disarmClear();
     filter = tagFilter = '';
     editing = null;
@@ -839,7 +999,10 @@ disposers.push(
     searchActions = Object.create(null);
     if (ignoredApp()) cancelCapture();
     if (desk.settings.island_tip !== '1') clearIsland();
-    if (vault.history.length > maxHistory()) save({ history: vault.history });
+    // A display or search preference must never prune a restored vault.
+    const limit = maxHistory();
+    if (limit !== configuredLimit && vault.history.length > limit) save({ history: vault.history });
+    configuredLimit = limit;
     draw();
   }),
   desk.on('theme', draw),

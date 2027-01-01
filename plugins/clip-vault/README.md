@@ -6,8 +6,10 @@ DeskGlaze API 11 · v1.1.0 · [English](#english)
 
 ## 记录、搜索与暂停
 
-- 点击顶栏图标打开面板。在「历史」或「置顶」中输入关键词，按回车筛选。点击条目复制原文。选择「置顶与管理」后可切换置顶，打开「点击删除单条」可逐条删除。右键菜单可快速复制短语、置顶和最近记录。
-- 在应用面板输入 `cb 邮箱`、`clip 邮箱` 或 `剪贴板 邮箱`。只输入前缀和空格可查看前 6 条，依次显示短语、置顶和最近历史。「直接搜索」支持至少两个字符的无前缀搜索，也可以关闭搜索。
+- 点击顶栏图标打开面板。「历史」「置顶」和「常用短语」默认各显示 **5 条**。在设置中拖动「面板展示历史条数」滑块（`visible_history`，3–20 条）即可调整，保存上限不变。列表放不下时，标题显示当前范围和总数（如 `1–5 / 12`）。拖动列表下方的滚动条可逐条移动，也可用「上一页」「下一页」翻页。
+- 在「历史」或「置顶」中输入关键词，按回车筛选。点击条目复制原文。选择「置顶与管理」后可切换置顶，打开「点击删除单条」可逐条删除。右键菜单可快速复制短语、置顶和最近记录。
+- 在应用面板输入 `cb 邮箱`、`clip 邮箱` 或 `剪贴板 邮箱`，最多返回 6 条。只输入前缀和空格或匹配分数相同时，依次显示短语、置顶和最近历史，同组内保留原顺序。「直接搜索」支持至少两个字符的无前缀搜索，也可以关闭搜索。
+- 「模糊搜索」（`fuzzy_search`）默认开启，适用于应用搜索和面板筛选。连续匹配排在最前。多个词用空格分隔，顺序不限，标题和正文合起来须包含每个词（最多 8 个）。单个词至少两个字符时可按顺序跳字，字符间距过大则不匹配。例如 `dgp` 能找到 `DeskGlaze Plugins`，`剪贴方` 能找到「剪贴板配置方案」。关闭后只匹配连续文本，保留原顺序。两种模式都忽略大小写，最多取查询的前 64 个 Unicode 码点。
 - 通过面板、顶栏右键菜单、控制中心磁贴或命令暂停记录。暂停状态会保留到下次启动。暂停期间不自动读取剪贴板，恢复后不补录。手动操作、菜单和搜索仍可用。
 - 设置中可隐藏顶栏图标、显示条数或启用 2 秒复制提示。面板关闭时，灵动岛提示和悬停展开都不显示已保存的内容。
 
@@ -59,9 +61,13 @@ DeskGlaze API 11 · v1.1.0 · [English](#english)
 
 ### Capture and search
 
-Open the bar icon to filter History or Pinned with Enter, then select a row to copy it. Use **Pin & manage** to toggle pins or enable individual deletion. The context menu offers quick access to snippets, pins and recent clips.
+Open the bar icon to see **5 items** at a time in History, Pinned or Snippets. Adjust **Visible clips in panel** (`visible_history`, 3–20) without changing the storage limit. Longer lists show the current range and total, such as `1–5 / 12`. Drag the scrollbar below the rows to move one item at a time or use **Prev** and **Next** to page through the list.
 
-Search with `cb `, `clip ` or `剪贴板 ` and an optional keyword. Up to six results appear, with snippets first, then pins and recent history. Direct mode accepts at least two characters without a prefix. Search can also be disabled.
+In History or Pinned, type a filter and press Enter, then select a row to copy it. Use **Pin & manage** to toggle pins or enable individual deletion. The context menu offers quick access to snippets, pins and recent clips.
+
+Search with `cb `, `clip ` or `剪贴板 ` and an optional keyword. Up to six results appear. With an empty query or equal scores, snippets come first, then pins and recent history, keeping the original order within each group. Direct mode accepts at least two characters without a prefix. App search can also be disabled.
+
+**Fuzzy search** (`fuzzy_search`) is on by default for both app search and panel filters. Contiguous matches rank first. Space-separated terms can appear in any order, but all must occur in the title or body (up to eight terms). For a single term of at least two characters, letters may be skipped if the matches stay close together and in order. For example, `dgp` finds `DeskGlaze Plugins` and `剪贴方` finds `剪贴板配置方案`. Turn it off to keep only contiguous matches in the original order. Both modes ignore case and use the first 64 Unicode code points of the query.
 
 Pause capture from the panel, bar menu, tile or command. Pause persists across restarts. Clip Vault skips automatic reads while paused and never backfills missed clips. Manual actions, the menu and search still work. With the panel closed, the optional two-second island tip and hover view never show saved content.
 
