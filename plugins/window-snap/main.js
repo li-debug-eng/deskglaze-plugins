@@ -892,7 +892,12 @@ async function place(win, rect, screen, action, before = currentRect(win), launc
   } finally {
     if (launch) launch.expectRestore = null;
   }
-  if (launch && launch.expired(win.id)) return;
+  if (launch && launch.expired(win.id)) {
+    if (wasMax && !launch.moved.has(win.id) && !(history.get(win.id)?.time >= launch.time)) {
+      remember(win, { observed: [preRestore, bounds.get(win.id)], maximized: false, action: 'auto' }, before);
+    }
+    return;
+  }
   const preMove = bounds.get(win.id);
   await windowCall('move', win.id, rect);
   const postMove = bounds.get(win.id);
