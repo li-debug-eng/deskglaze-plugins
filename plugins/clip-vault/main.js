@@ -196,7 +196,7 @@ function splitSnippetInput(raw) {
       continue;
     }
     if (ch === '|') {
-      return { hasTitle: true, title: title.trim(), text: raw.slice(i + 1).replace(/^[ \t]+/, '') };
+      return { hasTitle: true, title: title.trim(), text: raw.slice(i + 1).replace(/^ /, '') };
     }
     title += ch;
   }
@@ -211,7 +211,7 @@ function saveSnippet(raw, parseTitle, target = null) {
   const title = parsed.hasTitle ? limit(parsed.title, 80) : '';
   const text = limit(parsed.text, MAX_CHARS);
   if (!text.trim()) return flash(t('请输入短语内容', 'Enter some snippet text'));
-  const item = { title: title || limit(text, 18), text };
+  const item = { title: title || limit(text.trim(), 18), text };
   const snippets = target ? vault.snippets.map(i => i === target ? item : i) : [item, ...vault.snippets];
   if (save({ snippets })) {
     editing = null;
