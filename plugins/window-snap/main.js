@@ -882,11 +882,17 @@ function isMaximized(win, screen) {
 
 async function place(win, rect, screen, action, before = currentRect(win), launch) {
   const preRestore = bounds.get(win.id);
+  const wasMax = !!launch && isMaximized(win, screen);
+  if (wasMax) launch.expectRestore = win.id;
   // API 11 does not expose IsZoomed. Restore before every move, even when
   // the window looks normal, and give its own UI thread time to settle.
-  await windowCall('restore', win.id);
-  await settle();
-  if (launch && pendingLaunches.get(launch.exe) !== launch) return;
+  try {
+    await windowCall('restore', win.id);
+    await settle();
+  } finally {
+    if (launch) launch.expectRestore = null;
+  }
+  if (launch && launch.expired(win.id)) return;
   const preMove = bounds.get(win.id);
   await windowCall('move', win.id, rect);
   const postMove = bounds.get(win.id);
@@ -920,13 +926,15 @@ async function autoSnap(launch) {
   const { exe, act, time, moved } = launch;
   const custom = CUSTOM_COMMANDS.indexOf(act);
   // A slow RPC or queued layout must not cause an unexpected move much later.
-  const expired = () => pendingLaunches.get(exe) !== launch || Date.now() - time > 2500 ||
-    (custom >= 0 && !customPresets[custom]);
+  const expired = (winId = '') => pendingLaunches.get(exe) !== launch || Date.now() - time > 2500 ||
+    (custom >= 0 && !customPresets[custom]) ||
+    (!!winId && (moved.has(winId) || history.get(winId)?.time >= time));
+  launch.expired = expired;
   if (expired()) return;
   await readWindows();
   if (expired()) return;
   const win = visibleWindows().find(w => w.exe.toLowerCase() === exe);
-  if (!win || moved.has(win.id) || history.get(win.id)?.time >= time) return;
+  if (!win || expired(win.id)) return;
   const before = currentRect(win), screen = screenFor(before);
   if (act === 'snap_max') {
     if (isMaximized(win, screen)) return;
@@ -1433,7 +1441,10 @@ function onSpace(event) {
   if (pendingLaunches.size) {
     for (const [id, rect] of bounds) {
       if (!previous.has(id) || sameRect(previous.get(id), rect)) continue;
-      for (const launch of pendingLaunches.values()) launch.moved.add(id);
+      for (const launch of pendingLaunches.values()) {
+        if (launch.expectRestore === id) launch.expectRestore = null;
+        else launch.moved.add(id);
+      }
     }
   }
   if (before.length !== screens.length) { bar(); menu(); }
