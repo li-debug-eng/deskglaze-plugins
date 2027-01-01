@@ -894,20 +894,26 @@ function unload() {
   dispose(disposers);
 }
 
-for (const [id, title] of [
-  ['toggle_awake', t('开关防息屏', 'Toggle Keep Awake')],
-  ['awake_30m', t('防息屏 30 分钟', 'Keep Awake 30 min')],
-  ['awake_1h', t('防息屏 1 小时', 'Keep Awake 1 hr')],
-  ['cycle_plan', t('切换下一个电源计划', 'Cycle Power Plan')],
-]) {
-  disposers.push(desk.commands.register(id, { title }, () => act({ act: id })));
+if (typeof desk.commands?.register === 'function') {
+  for (const [id, title] of [
+    ['toggle_awake', t('开关防息屏', 'Toggle Keep Awake')],
+    ['awake_30m', t('防息屏 30 分钟', 'Keep Awake 30 min')],
+    ['awake_1h', t('防息屏 1 小时', 'Keep Awake 1 hr')],
+    ['cycle_plan', t('切换下一个电源计划', 'Cycle Power Plan')],
+  ]) {
+    disposers.push(desk.commands.register(id, { title }, () => act({ act: id })));
+  }
 }
 
-desk.hints('schedule', [
-  { label: t('工作日 09:00-18:00', 'Weekdays 09:00-18:00'), value: t('工作日 09:00-18:00', 'weekdays 09:00-18:00') },
-  { label: t('每天 09:00-22:00', 'Daily 09:00-22:00'), value: t('每天 09:00-22:00', 'daily 09:00-22:00') },
-  { label: t('清空', 'Clear'), value: '' },
-]);
+if (typeof desk.hints === 'function') {
+  try {
+    desk.hints('schedule', [
+      { label: t('工作日 09:00-18:00', 'Weekdays 09:00-18:00'), value: t('工作日 09:00-18:00', 'weekdays 09:00-18:00') },
+      { label: t('每天 09:00-22:00', 'Daily 09:00-22:00'), value: t('每天 09:00-22:00', 'daily 09:00-22:00') },
+      { label: t('清空', 'Clear'), value: '' },
+    ]);
+  } catch {}
+}
 
 disposers.push(
   desk.on('act', act),
@@ -935,7 +941,7 @@ disposers.push(
     powerReady = false;
     stopTimers();
     // 跳过错过的开始事件，同时防止休眠期间漏掉结束事件而一直保持唤醒。
-    if (state.autoSchedule && schedule.startedOn !== scheduleStartDay(schedule)) state.autoSchedule = false;
+    if (state.autoSchedule && (!schedule || schedule.startedOn !== scheduleStartDay(schedule))) state.autoSchedule = false;
     syncAwake();
     readPower(true);
   }),
