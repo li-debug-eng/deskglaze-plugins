@@ -366,9 +366,9 @@ function previewGrid() {
     const start = clamp(x + Math.min(20, w / 2), 16, width - 16);
     let cx = start, cy = clamp(y + Math.min(20, h / 2), 16, height - 16);
     const step = cy > height / 2 ? -32 : 32;
-    while (labels.some(l => Math.abs(l.cx - cx) < 32 && Math.abs(l.cy - cy) < 32)) {
+    for (let tries = 0; tries < 16 && labels.some(l => Math.abs(l.cx - cx) < 32 && Math.abs(l.cy - cy) < 32); tries++) {
       cx += 32;
-      if (cx > x + w - 16) { cx = start; cy += step; }
+      if (cx > x + w - 16) { cx = start; cy = clamp(cy + step, 16, height - 16); }
     }
     labels.push({ cx, cy, color });
   });
