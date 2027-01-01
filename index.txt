@@ -1,6 +1,6 @@
 # 自动生成，不要手改
-ref=d796c9e70c9e558f932b2ae2e98ed87393eaff31
-time=1798794829
+ref=c4e85cb3b680189b520c8572e8652d9034ceff41
+time=1798794867
 top=island
 tag=效率
 tag.en=Productivity
@@ -652,6 +652,20 @@ icon=icon.png|6406814fa0339ad298468cea30b65146912cc7aa0a66fc086a8b9dd298d945e4|4
 preview=preview.jpg|d0c9ed9118d0d88f682c3c2b32c95d6e77a949a407971167e4d10d4da8fda9e7|28911
 file=plugin.ini|aada20416408f9a357f35488031f5caa65463b1f7f55a0596539f5780d696540|1152
 file=weather.ps1|03d94f6c3635c8b6e9d5878051cb3c5b402a093ab0bec30d9c488a5477a1eaa3|5894
+
+[window-snap]
+name=窗口分屏
+desc=一键窗口分屏、跨屏移动与工作区布局记忆，原生零外部进程，不联网
+name.en=Window Snap
+desc.en=One-click window tiling, multi-monitor move, and workspace layouts, offline
+author=li-debug-eng
+tag=效率
+version=1.0.0
+api=11
+permissions=manage,layout,window,layer
+file=README.md|a36915305a806d7dc50dacb1536d8178d10a6bb0663c3971c401da2a8b530840|8894
+file=main.js|5a4bd2cc0dd94b952390bc5a8521b291cf1bafbd7259a12f03c544f727b7429e|36290
+file=plugin.ini|9f0d0783abba7c374d5ebb29b6993ef19bbbf971ba4e62c495dfdb4915e7c06a|3005
 
 [world-clock]
 name=世界时钟
