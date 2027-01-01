@@ -34,7 +34,7 @@ DeskGlaze API 11 · v1.1.0 · [English](#english)
 - 面板、右键菜单和应用搜索都会在**选中复制时**展开正文中的占位符，原模板不变。`{date}`、`{time}`、`{datetime}` 分别使用本地时间 `YYYY-MM-DD`、`HH:mm:ss`、`YYYY-MM-DD HH:mm`。
 - 只有正文含 `{clip}` 才为展开操作读取剪贴板。多处占位符共用一次读取，剪贴板中没有文本时填入空串。读取失败、超时或结果为空时保留原剪贴板。
 - 标题和正文都支持 `#工作`、`#sql` 等标签。最多显示 6 个不同的快捷标签，选「全部」重置。应用搜索可用 `cb #工作` 或 `cb #工作 跟进` 查找短语。标签不区分大小写，放在标题中就不会随正文复制。
-- 在「管理短语」中点选条目，输入 `标题 | 内容` 后回车原位更新。可点「复制原稿」获取未展开的模板，再粘贴修改。也可选择「取消编辑」或「删除这条短语」。
+- 在「管理短语」中点选条目，输入 `标题 | 内容` 后回车原位更新。可点「复制原稿」获取未展开的模板，再粘贴修改（标题中的 `|` 和 `\` 会自动转义为 `\|` 与 `\\`）。也可选择「取消编辑」或「删除这条短语」。
 
 ## 备份和导入
 
@@ -91,7 +91,7 @@ The panel, menu and app search expand placeholders only when you select a snippe
 
 Add tags such as `#work` or `#sql` to titles or bodies. Up to six distinct tags appear as quick filters. Choose **All** to reset. Search for `cb #work` or `cb #work follow` to match whole tags regardless of case. Put tags in titles to keep them out of copied text.
 
-Under **Manage snippets**, select an item, enter `Title | text` and press Enter to update it in place. **Copy draft** copies the unexpanded template for pasting and editing. You can also cancel or delete the selected snippet.
+Under **Manage snippets**, select an item, enter `Title | text` and press Enter to update it in place. **Copy draft** copies the unexpanded template for pasting and editing (escaping `|` and `\` in the title as `\|` and `\\`). You can also cancel or delete the selected snippet.
 
 ### Clipboard backup
 

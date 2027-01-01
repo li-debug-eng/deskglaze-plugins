@@ -183,13 +183,33 @@ function capture(raw) {
   if (save({ history }, entry)) draw();
 }
 
+function formatSnippetDraft(item) {
+  return item.title.replace(/[\\|]/g, '\\$&') + ' | ' + item.text;
+}
+
+function splitSnippetInput(raw) {
+  let title = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '\\' && i + 1 < raw.length && (raw[i + 1] === '|' || raw[i + 1] === '\\')) {
+      title += raw[++i];
+      continue;
+    }
+    if (ch === '|') {
+      return { hasTitle: true, title: title.trim(), text: raw.slice(i + 1).replace(/^[ \t]+/, '') };
+    }
+    title += ch;
+  }
+  return { hasTitle: false, title: '', text: raw };
+}
+
 function saveSnippet(raw, parseTitle, target = null) {
   if (target && !vault.snippets.includes(target)) return;
   if (!target && vault.snippets.length >= MAX_SNIPPETS) return flash(t('短语已达 60 条上限', 'Limit of 60 snippets reached'));
-  const split = parseTitle ? raw.indexOf('|') : -1;
-  if (target && split < 0) return flash(t('请按「标题 | 内容」格式编辑', 'Use Title | text to edit'));
-  const title = split < 0 ? '' : limit(raw.slice(0, split).trim(), 80);
-  const text = limit(split < 0 ? raw : raw.slice(split + 1).replace(/^[ \t]+/, ''), MAX_CHARS);
+  const parsed = parseTitle ? splitSnippetInput(raw) : { hasTitle: false, title: '', text: raw };
+  if (target && !parsed.hasTitle) return flash(t('请按「标题 | 内容」格式编辑', 'Use Title | text to edit'));
+  const title = parsed.hasTitle ? limit(parsed.title, 80) : '';
+  const text = limit(parsed.text, MAX_CHARS);
   if (!text.trim()) return flash(t('请输入短语内容', 'Enter some snippet text'));
   const item = { title: title || limit(text, 18), text };
   const snippets = target ? vault.snippets.map(i => i === target ? item : i) : [item, ...vault.snippets];
@@ -279,21 +299,29 @@ function formatJson(raw) {
 }
 
 function trimUrl(url) {
-  let value = url;
-  while (value.length) {
-    const last = value[value.length - 1];
-    if (/[.,;:!?]/.test(last)) {
-      value = value.slice(0, -1);
+  let end = url.length;
+  let paren = 0, bracket = 0, brace = 0;
+  for (let i = 0; i < end; i++) {
+    const ch = url[i];
+    if (ch === '(') paren--;
+    else if (ch === ')') paren++;
+    else if (ch === '[') bracket--;
+    else if (ch === ']') bracket++;
+    else if (ch === '{') brace--;
+    else if (ch === '}') brace++;
+  }
+  while (end > 0) {
+    const last = url[end - 1];
+    if (last === '.' || last === ',' || last === ';' || last === ':' || last === '!' || last === '?') {
+      end--;
       continue;
     }
-    const open = last === ')' ? '(' : last === ']' ? '[' : last === '}' ? '{' : '';
-    if (open && value.split(last).length > value.split(open).length) {
-      value = value.slice(0, -1);
-      continue;
-    }
+    if (last === ')' && paren > 0) { paren--; end--; continue; }
+    if (last === ']' && bracket > 0) { bracket--; end--; continue; }
+    if (last === '}' && brace > 0) { brace--; end--; continue; }
     break;
   }
-  return value;
+  return end === url.length ? url : url.slice(0, end);
 }
 
 function extractLinks(raw) {
@@ -326,7 +354,8 @@ function transform(job, raw) {
 // releases the read/write slot. Coalesce capture separately from user actions.
 let reading = null, writing = null, dirtyClipboard = false, debounceTimer = null;
 let pendingCaptureDiscard = null;
-let lastSelfWriteText = '', lastSelfWriteAt = 0, echoTimer = null, pendingEcho = '';
+let lastSelfWriteText = '', lastSelfWriteAt = 0, lastSelfWriteId = 0, selfWriteSeq = 0;
+let echoTimer = null, pendingEcho = '', pendingEchoId = 0;
 const pending = [];
 
 function watch(job, start, finish) {
@@ -335,6 +364,7 @@ function watch(job, start, finish) {
     if (unloaded) return;
     job.expired = true;
     job.echo = '';
+    job.echoId = 0;
     pending.length = 0;
     flash(t('剪贴板操作超时', 'Clipboard operation timed out'));
     pump();
@@ -372,8 +402,9 @@ function pump() {
   }
   if (dirtyClipboard && debounceTimer === null && !vault.paused && !reading && (!writing || writing.expired)) {
     dirtyClipboard = false;
-    const job = { kind: 'capture', echo: pendingEcho };
+    const job = { kind: 'capture', echo: pendingEcho, echoId: pendingEchoId };
     pendingEcho = '';
+    pendingEchoId = 0;
     if (pendingCaptureDiscard) {
       job.discard = pendingCaptureDiscard;
       pendingCaptureDiscard = null;
@@ -390,7 +421,13 @@ function changed() {
   if (ignoredApp()) return cancelCapture();
   // Snapshot on notification. Another native read may hold the capture slot
   // past the echo timeout, or a later write may replace the global marker.
-  pendingEcho = nowMs() - lastSelfWriteAt <= 1500 ? lastSelfWriteText : '';
+  if (lastSelfWriteId && nowMs() - lastSelfWriteAt <= 1500) {
+    pendingEcho = lastSelfWriteText;
+    pendingEchoId = lastSelfWriteId;
+  } else {
+    pendingEcho = '';
+    pendingEchoId = 0;
+  }
   pendingCaptureDiscard = null;
   dirtyClipboard = true;
   clearTimeout(debounceTimer);
@@ -429,27 +466,52 @@ function read(job) {
   });
 }
 
-function markSelfWrite(text) {
+function markSelfWrite(text, id) {
   clearTimeout(echoTimer);
   // Backups can be larger than a native read. Match the observable prefix too.
   lastSelfWriteText = limit(text, READ_CAP);
   lastSelfWriteAt = nowMs();
+  lastSelfWriteId = id;
   if (!text) {
+    lastSelfWriteId = 0;
     echoTimer = null;
     return;
   }
   echoTimer = setTimeout(() => {
-    lastSelfWriteText = '';
+    if (lastSelfWriteId === id) {
+      lastSelfWriteText = '';
+      lastSelfWriteId = 0;
+    }
     echoTimer = null;
   }, 1500);
 }
 
+function invalidateSelfWrite(id) {
+  if (lastSelfWriteId === id) {
+    clearTimeout(echoTimer);
+    echoTimer = null;
+    lastSelfWriteText = '';
+    lastSelfWriteAt = 0;
+    lastSelfWriteId = 0;
+  }
+  if (pendingEchoId === id) {
+    pendingEcho = '';
+    pendingEchoId = 0;
+  }
+  if (reading && reading.kind === 'capture' && reading.echoId === id) {
+    reading.echo = '';
+    reading.echoId = 0;
+  }
+}
+
 function write(job) {
+  const writeId = ++selfWriteSeq;
   writing = job;
-  markSelfWrite(job.text);
+  markSelfWrite(job.text, writeId);
   watch(job, () => desk.clipboard.writeText(job.text), ok => {
     writing = null;
-    markSelfWrite(ok === true ? job.text : '');
+    if (ok === true) markSelfWrite(job.text, writeId);
+    else invalidateSelfWrite(writeId);
     if (job.expired) return;
     if (ok !== true) return flash(t('复制失败', 'Copy failed'));
     const message = job.message || (job.kind === 'copy_plain'
@@ -468,6 +530,7 @@ function cancelCapture() {
   debounceTimer = null;
   dirtyClipboard = false;
   pendingEcho = '';
+  pendingEchoId = 0;
   pendingCaptureDiscard = null;
   if (reading && reading.kind === 'capture') reading.cancelled = true;
 }
@@ -735,7 +798,7 @@ function itemAction({ item, operation }) {
     disarmClear();
     return draw();
   }
-  if (operation === 'draft') return enqueue('copy', item.title + ' | ' + item.text);
+  if (operation === 'draft') return enqueue('copy', formatSnippetDraft(item));
   if (item.title) {
     if (save({ snippets: vault.snippets.filter(i => i !== item) })) {
       editing = null;
@@ -978,6 +1041,7 @@ function unload() {
   activeWatchdogs.clear();
   pending.length = 0;
   lastSelfWriteText = filter = tagFilter = foregroundExe = '';
+  lastSelfWriteAt = lastSelfWriteId = 0;
   editing = null;
   actions = searchActions = Object.create(null);
   for (const off of disposers) {
